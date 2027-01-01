@@ -463,5 +463,50 @@ Consolidates package IDs, display names, categories, summaries, icon paths, defa
 4. **Phase 4 — Native `QProcess` Package & Stratum Installer:**
    - Wire `InstallDialog` and `installer_worker.py` to the installation scripts with real-time progress bars and collapsible terminal log view.
 5. **Phase 5 — Arch Linux `PKGBUILD` & Multi-Edition Testing:**
-   - Update `PKGBUILD` (`python-pyqt6`, `qt6-wayland`, `qt6ct` in `optdepends`, full `/opt/maneki-neko` installation) and test `--mode gnome` and `--mode wm` across all 5 theme modes.
+   - Update `PKGBUILD` (`python-pyqt6`, `qt6-wayland`, `qt6-svg`, `qt6ct` in `optdepends`, full `/opt/maneki-neko` installation) and test `--mode gnome` and `--mode wm` across all 5 theme modes.
+
+---
+
+## 8. Packaging & Automated `PKGBUILD` Dependencies Reference
+
+Mirrored from `requirements.txt` for use when generating the automated Arch / StratOS `PKGBUILD`.
+
+### 8.1 Python Dependency
+- **Only third-party Python package:** `PyQt6>=6.6.0` (verified with `PyQt6 6.12.0` / `PyQt6-Qt6 6.12.0` / `PyQt6-sip 13.13.0`).
+- All other imports in `src/` and `test_env/` are strictly Python standard library modules (`argparse`, `configparser`, `copy`, `dataclasses`, `json`, `os`, `pathlib`, `re`, `shutil`, `subprocess`, `sys`, `tempfile`, `typing`).
+- **Minimum Python version:** `>= 3.10`.
+- On Arch / StratOS Linux, use the system package `python-pyqt6` instead of `pip`.
+
+### 8.2 Suggested `PKGBUILD` `depends` & `optdepends`
+
+```bash
+depends=(
+    'python>=3.10'
+    'python-pyqt6'
+    'qt6-wayland'   # Wayland platform plugin (GNOME, Hyprland, Niri, SwayFX)
+    'qt6-svg'       # SVG icon rendering (stratmacs.svg, stratvim.svg, hicolor SVGs)
+    'bash'          # Executes src/scripts/installscripts/*.sh
+    'polkit'        # Provides pkexec for privileged pacman / AUR / brl actions
+    'xdg-utils'     # Provides xdg-mime and xdg-open (default apps & WM configs)
+    'pacman'        # System updates and package installation
+)
+
+optdepends=(
+    'bedrock-linux: fetch/remove Arch, Fedora, and Ubuntu strata (brl)'
+    'flatpak: install Flatpak apps and scan Flatpak .desktop exports'
+    'yay: build and install AUR packages via aurPackageBuilder.sh'
+    'qt6ct: system color palette sync and launchable Qt6 config tool'
+    'glib2: sync GNOME Shell interface font via gsettings'
+    'gnome-tweaks: launch GNOME Tweaks from SetupPage (GNOME edition)'
+    'nwg-look: launch GTK theme settings from SetupPage (WM editions)'
+    'kitty: optional terminal fallback for interactive TUI scripts'
+    'foot: optional terminal fallback for interactive TUI scripts'
+    'alacritty: optional terminal fallback for interactive TUI scripts'
+    'gnome-terminal: optional terminal fallback for interactive TUI scripts'
+    'ptyxis: optional terminal fallback for interactive TUI scripts'
+    'xterm: final terminal fallback for interactive TUI scripts'
+)
+```
+
+*(Note: `detect_preferred_terminal()` also checks `kgx`, `wezterm`, `xfce4-terminal`, and `konsole` before falling back to `xterm`.)*
 

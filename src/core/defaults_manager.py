@@ -257,14 +257,30 @@ class DesktopAppEntry:
         stem_lower = self.desktop_id.removesuffix(".desktop").lower()
         icon_lower = icon_key.lower()
 
-        # 1. If Icon= is already an absolute path
+        # 1. Check bundled StratOS high-DPI icons from data/packages.json first
+        # (unless it is a sub-application variant like libreoffice-calc / libreoffice-impress
+        # that is not explicitly aliased in packages.json).
+        bundled_map = load_bundled_icon_map()
+        for candidate_key in (icon_lower, stem_lower):
+            if candidate_key in bundled_map:
+                resolved = resolve_asset(bundled_map[candidate_key])
+                if resolved.is_file():
+                    return resolved
+
+        # Also check direct filename match in assets/icons/app_icons/ (.png or .svg)
+        if icon_lower:
+            for ext in (".png", ".svg"):
+                direct_bundled = APP_ICONS_DIR / f"{icon_lower}{ext}"
+                if direct_bundled.is_file():
+                    return direct_bundled
+
+        # 2. If Icon= is already an absolute path
         if icon_key.startswith("/"):
             abs_p = Path(icon_key)
             if abs_p.is_file():
                 return abs_p
 
-        # 2. Search Flatpak (user & system), Bedrock cross, and system hicolor/pixmaps dirs first
-        # so sub-applications (e.g. libreoffice-calc, libreoffice-impress) get their exact icon.
+        # 3. Search Flatpak (user & system), Bedrock cross, and system hicolor/pixmaps dirs
         if icon_key:
             search_roots = [
                 Path.home() / ".local/share/flatpak/exports/share/icons/hicolor",
@@ -292,21 +308,6 @@ class DesktopAppEntry:
                         cand = pix_dir / f"{icon_key}{ext}"
                         if cand.is_file():
                             return cand
-
-        # 3. Check bundled StratOS high-DPI icons from data/packages.json
-        bundled_map = load_bundled_icon_map()
-        for candidate_key in (icon_lower, stem_lower):
-            for known_sub, asset_ref in bundled_map.items():
-                if candidate_key == known_sub or candidate_key.startswith(f"{known_sub}."):
-                    resolved = resolve_asset(asset_ref)
-                    if resolved.is_file():
-                        return resolved
-
-        # Also check direct filename match in assets/icons/app_icons/
-        if icon_lower:
-            direct_bundled = APP_ICONS_DIR / f"{icon_lower}.png"
-            if direct_bundled.is_file():
-                return direct_bundled
 
         # 4. Fallback asset path
         fb = resolve_asset(fallback_asset)

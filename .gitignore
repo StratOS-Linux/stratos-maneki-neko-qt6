@@ -24,4 +24,5 @@ pkg/
 .idea/
 .DS_Store
 *~
+*.code-workspace
 
