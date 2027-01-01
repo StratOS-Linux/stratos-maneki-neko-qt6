@@ -25,9 +25,10 @@ from src.core.environment import detect_edition
 from src.core.paths import register_qt_search_paths
 from src.core.theme_manager import (
     THEME_ORDER,
-     ThemeManager,
+    ThemeManager,
     configure_qt_platform_theme_env,
 )
+from src.core.window_geometry import parse_screen_spec
 from src.ui.main_window import MainWindow
 
 
@@ -59,16 +60,31 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Simulate system setup and package installation commands without modifying the system",
     )
+    parser.add_argument(
+        "--simulate-screen",
+        metavar="WxH",
+        default=None,
+        help="Simulate a target screen resolution (e.g. '1280x800') for launch geometry testing",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    simulated_screen = None
+    if args.simulate_screen:
+        try:
+            simulated_screen = parse_screen_spec(args.simulate_screen)
+        except ValueError as exc:
+            print(f"[Maneki Neko] {exc}", file=sys.stderr)
+            return 2
+
     configure_qt_platform_theme_env()
 
     app = QtWidgets.QApplication(sys.argv if argv is None else [sys.argv[0], *argv])
     app.setApplicationName("StratOS Maneki Neko")
-    app.setOrganizationName("StratOS")
+    app.setOrganizationName("StratOS Linux")
+    app.setDesktopFileName("maneki-neko")
 
     register_qt_search_paths()
 
@@ -82,7 +98,11 @@ def main(argv: list[str] | None = None) -> int:
         initial_theme_override=args.theme,
     )
 
-    window = MainWindow(theme_manager=theme_manager, dry_run=args.dry_run)
+    window = MainWindow(
+        theme_manager=theme_manager,
+        dry_run=args.dry_run,
+        simulated_screen=simulated_screen,
+    )
     window.show()
     return app.exec()
 

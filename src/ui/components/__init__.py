@@ -11,6 +11,7 @@ from src.ui.components.adw_carousel import (
     CarouselIndicatorDots,
     CarouselNavButton,
 )
+from src.ui.components.flow_layout import FlowLayout
 from src.ui.components.header_bar import (
     HamburgerMenuButton,
     HeaderBar,
@@ -27,6 +28,7 @@ __all__ = [
     "CarouselIndicatorDots",
     "CarouselNavButton",
     "DefaultAppRow",
+    "FlowLayout",
     "HamburgerMenuButton",
     "HeaderBar",
     "HeaderStepButton",

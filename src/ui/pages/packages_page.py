@@ -12,8 +12,10 @@ from src.core.paths import (
 )
 from src.core.runner import TaskRunner
 from src.ui.components.adw_card import AdwActionRow, AdwPreferencesGroup
+from src.ui.components.flow_layout import FlowLayout
 from src.ui.components.header_bar import HeaderStepButton
 from src.ui.components.toggle_switch import ToggleSwitch
+from src.ui.responsive import ContentClamp, ResponsiveState
 
 
 class PackagesPage(QtWidgets.QWidget):
@@ -49,72 +51,44 @@ class PackagesPage(QtWidgets.QWidget):
         self._active_category: str = "all"
 
         horiz_pad = 78 if self._carousel_mode else 32
+        max_content_w = ResponsiveState.content_max_width(self._carousel_mode)
 
         outer = QtWidgets.QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        # Top Filter Bar (Title + Search + Flatpak System-Wide Toggle + Reset/Clear)
-        filter_frame = QtWidgets.QWidget(self)
-        filter_layout = QtWidgets.QVBoxLayout(filter_frame)
-        filter_layout.setContentsMargins(horiz_pad, 16, horiz_pad, 10)
-        filter_layout.setSpacing(10)
+        # Top Filter Bar (3 clean semantic rows inside ContentClamp so nothing overlaps at any width)
+        self.filter_frame = QtWidgets.QWidget(self)
+        self.filter_layout = QtWidgets.QVBoxLayout(self.filter_frame)
+        self.filter_layout.setContentsMargins(0, 14, 0, 8)
+        self.filter_layout.setSpacing(8)
 
-        top_row = QtWidgets.QHBoxLayout()
-        top_row.setSpacing(12)
+        # Row 1: Title + Flatpaks System-Wide Toggle
+        header_row = QtWidgets.QHBoxLayout()
+        header_row.setContentsMargins(0, 0, 0, 0)
+        header_row.setSpacing(10)
 
-        title = QtWidgets.QLabel("Curated Software Installer", filter_frame)
-        title.setObjectName("PageTitle")
-        top_row.addWidget(title)
-
-        top_row.addStretch(1)
-
-        self.search_entry = QtWidgets.QLineEdit(filter_frame)
-        self.search_entry.setPlaceholderText(
-            "Search applications (e.g. Firefox, VSCodium, StratVIM)..."
+        self.title_label = QtWidgets.QLabel("Curated Software Installer", self.filter_frame)
+        self.title_label.setObjectName("PageTitle")
+        self.title_label.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding,
+            QtWidgets.QSizePolicy.Policy.Preferred,
         )
-        self.search_entry.setMinimumWidth(260)
-        self.search_entry.textChanged.connect(self._apply_filters)
-        top_row.addWidget(self.search_entry)
+        header_row.addWidget(self.title_label, stretch=1)
 
-        defaults_btn = QtWidgets.QPushButton("Reset Defaults", filter_frame)
-        defaults_btn.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
-        defaults_btn.clicked.connect(self.reset_to_defaults)
-        top_row.addWidget(defaults_btn)
-
-        clear_btn = QtWidgets.QPushButton("Clear All", filter_frame)
-        clear_btn.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
-        clear_btn.clicked.connect(self.clear_all_selections)
-        top_row.addWidget(clear_btn)
-
-        filter_layout.addLayout(top_row)
-
-        # Second row: Category Pill Strip + Install Flatpaks System-Wide Toggle
-        cat_row = QtWidgets.QHBoxLayout()
-        cat_row.setSpacing(6)
-
-        all_btn = self._create_category_pill("all", "All", filter_frame)
-        all_btn.setChecked(True)
-        cat_row.addWidget(all_btn)
-
-        for cat in self._catalog.get("categories", []):
-            cat_id = cat["id"]
-            cat_label = cat.get("label") or cat.get("title") or cat_id
-            btn = self._create_category_pill(cat_id, cat_label, filter_frame)
-            cat_row.addWidget(btn)
-
-        cat_row.addStretch(1)
-
-        # Install Flatpaks System-Wide Toggle right inside the Software Installer header
-        flatpak_lbl = QtWidgets.QLabel("Flatpaks System-Wide:", filter_frame)
-        flatpak_lbl.setObjectName("RowTitle")
-        flatpak_lbl.setToolTip(
+        self.flatpak_lbl = QtWidgets.QLabel("Flatpaks System-Wide:", self.filter_frame)
+        self.flatpak_lbl.setObjectName("RowTitle")
+        self.flatpak_lbl.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Fixed,
+            QtWidgets.QSizePolicy.Policy.Fixed,
+        )
+        self.flatpak_lbl.setToolTip(
             "When enabled, Flatpak apps are installed system-wide (--system) instead of per-user (--user)"
         )
-        cat_row.addWidget(flatpak_lbl)
+        header_row.addWidget(self.flatpak_lbl)
 
         self.flatpak_scope_switch = ToggleSwitch(
-            parent=filter_frame,
+            parent=self.filter_frame,
             checked=self._install_flatpaks_system_wide,
         )
         self.flatpak_scope_switch.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
@@ -122,32 +96,98 @@ class PackagesPage(QtWidgets.QWidget):
             "Toggle between --system (ON) and --user (OFF) for Flatpak package installations"
         )
         self.flatpak_scope_switch.toggled.connect(self._on_flatpak_scope_toggled)
-        cat_row.addWidget(self.flatpak_scope_switch)
+        header_row.addWidget(self.flatpak_scope_switch)
 
-        filter_layout.addLayout(cat_row)
-        outer.addWidget(filter_frame)
+        self.filter_layout.addLayout(header_row)
 
-        # Scrollable Package Groups
+        # Row 2: Expanding Search Field + Reset Defaults + Clear All
+        search_row = QtWidgets.QHBoxLayout()
+        search_row.setContentsMargins(0, 0, 0, 0)
+        search_row.setSpacing(8)
+
+        self.search_entry = QtWidgets.QLineEdit(self.filter_frame)
+        self.search_entry.setPlaceholderText(
+            "Search applications (e.g. Firefox, VSCodium, StratVIM)..."
+        )
+        self.search_entry.setMinimumWidth(140)
+        self.search_entry.setClearButtonEnabled(True)
+        self.search_entry.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding,
+            QtWidgets.QSizePolicy.Policy.Fixed,
+        )
+        self.search_entry.textChanged.connect(self._apply_filters)
+        search_row.addWidget(self.search_entry, stretch=1)
+
+        self.defaults_btn = QtWidgets.QPushButton("Reset Defaults", self.filter_frame)
+        self.defaults_btn.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self.defaults_btn.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Fixed,
+            QtWidgets.QSizePolicy.Policy.Fixed,
+        )
+        self.defaults_btn.clicked.connect(self.reset_to_defaults)
+        search_row.addWidget(self.defaults_btn)
+
+        self.clear_btn = QtWidgets.QPushButton("Clear All", self.filter_frame)
+        self.clear_btn.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self.clear_btn.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Fixed,
+            QtWidgets.QSizePolicy.Policy.Fixed,
+        )
+        self.clear_btn.clicked.connect(self.clear_all_selections)
+        search_row.addWidget(self.clear_btn)
+
+        self.filter_layout.addLayout(search_row)
+
+        # Row 3: Wrapping Category Pill Strip (FlowLayout — 1 row when wide, 2 rows when narrow)
+        self.cat_container = QtWidgets.QWidget(self.filter_frame)
+        self.cat_flow = FlowLayout(self.cat_container, margin=0, h_spacing=6, v_spacing=6)
+
+        all_btn = self._create_category_pill("all", "All", self.cat_container)
+        all_btn.setChecked(True)
+        self.cat_flow.addWidget(all_btn)
+
+        for cat in self._catalog.get("categories", []):
+            cat_id = cat["id"]
+            cat_label = cat.get("label") or cat.get("title") or cat_id
+            btn = self._create_category_pill(cat_id, cat_label, self.cat_container)
+            self.cat_flow.addWidget(btn)
+
+        self.filter_layout.addWidget(self.cat_container)
+
+        self.filter_clamp = ContentClamp(
+            child=self.filter_frame, max_width=max_content_w, parent=self
+        )
+        self.filter_clamp.set_horizontal_margins(horiz_pad, 0, horiz_pad, 0)
+        outer.addWidget(self.filter_clamp)
+
+        # Scrollable Package Groups (centered inside ContentClamp, scrollbar stays on outer edge)
         self.scroll = QtWidgets.QScrollArea(self)
         self.scroll.setWidgetResizable(True)
         self.scroll_content = QtWidgets.QWidget()
+        self.scroll_content.setObjectName("ScrollContents")
         self.scroll_layout = QtWidgets.QVBoxLayout(self.scroll_content)
-        self.scroll_layout.setContentsMargins(horiz_pad, 8, horiz_pad, 20)
-        self.scroll_layout.setSpacing(18)
+        self.scroll_layout.setContentsMargins(0, 6, 0, 20)
+        self.scroll_layout.setSpacing(16)
 
         self._populate_catalog()
         self.scroll_layout.addStretch(1)
 
-        self.scroll.setWidget(self.scroll_content)
+        self.scroll_clamp = ContentClamp(
+            child=self.scroll_content, max_width=max_content_w
+        )
+        self.scroll_clamp.set_horizontal_margins(horiz_pad, 0, horiz_pad, 0)
+        self.scroll.setWidget(self.scroll_clamp)
         outer.addWidget(self.scroll, stretch=1)
 
         # In GNOME Tour Carousel mode (no global FooterBar), show a centered Install CTA bar at the bottom
         self.inline_install_btn: QtWidgets.QPushButton | None = None
+        self._cta_layout: QtWidgets.QHBoxLayout | None = None
         if self._carousel_mode:
             cta_bar = QtWidgets.QWidget(self)
             cta_layout = QtWidgets.QHBoxLayout(cta_bar)
-            cta_layout.setContentsMargins(horiz_pad, 8, horiz_pad, 16)
+            cta_layout.setContentsMargins(horiz_pad, 8, horiz_pad, 14)
             cta_layout.addStretch(1)
+            self._cta_layout = cta_layout
 
             self.inline_install_btn = QtWidgets.QPushButton(cta_bar)
             self.inline_install_btn.setObjectName("PrimaryButton")
@@ -161,6 +201,35 @@ class PackagesPage(QtWidgets.QWidget):
             cta_layout.addStretch(1)
             outer.addWidget(cta_bar)
             self._sync_inline_install_btn()
+
+    def set_responsive_state(self, state: ResponsiveState) -> None:
+        """Adapt gutters, filter spacing, labels, and row reflow to the active window size."""
+        horiz_pad = state.gutter(self._carousel_mode)
+        top_pad = 10 if state.is_short else 14
+        bot_pad = 6 if state.is_short else 8
+
+        self.filter_clamp.set_horizontal_margins(horiz_pad, 0, horiz_pad, 0)
+        self.filter_layout.setContentsMargins(0, top_pad, 0, bot_pad)
+        self.scroll_clamp.set_horizontal_margins(horiz_pad, 0, horiz_pad, 0)
+
+        if self._cta_layout is not None:
+            self._cta_layout.setContentsMargins(
+                horiz_pad, 6 if state.is_short else 8, horiz_pad, 10 if state.is_short else 14
+            )
+
+        if state.is_compact:
+            self.flatpak_lbl.setText(
+                "System Flatpaks:" if state.width < 700 else "Flatpaks System-Wide:"
+            )
+            self.search_entry.setPlaceholderText("Search applications...")
+        else:
+            self.flatpak_lbl.setText("Flatpaks System-Wide:")
+            self.search_entry.setPlaceholderText(
+                "Search applications (e.g. Firefox, VSCodium, StratVIM)..."
+            )
+
+        for row in self._rows_by_id.values():
+            row.set_responsive_state(state)
 
     @property
     def install_flatpaks_system_wide(self) -> bool:

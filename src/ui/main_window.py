@@ -7,6 +7,13 @@ from PyQt6 import QtCore, QtGui, QtWidgets
 from src.core.paths import resolve_asset
 from src.core.runner import TaskRunner
 from src.core.theme_manager import ThemeManager
+from src.core.window_geometry import (
+    GNOME_MIN_LAUNCH_SIZE,
+    WM_MIN_LAUNCH_SIZE,
+    apply_initial_window_geometry,
+    center_window_on_screen,
+    resolve_target_available_geometry,
+)
 from src.ui.components import (
     AdwCarouselWidget,
     HeaderBar,
@@ -23,6 +30,7 @@ from src.ui.pages import (
     WelcomePage,
     build_gnome_tour_slides,
 )
+from src.ui.responsive import ContentClamp, ElidingLabel, ResponsiveState
 
 GNOME_TOUR_STEPS: tuple[str, ...] = (
     "Welcome",
@@ -49,11 +57,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self,
         theme_manager: ThemeManager,
         dry_run: bool = False,
+        simulated_screen: QtCore.QSize | None = None,
         parent: QtWidgets.QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.theme_manager = theme_manager
         self.dry_run = dry_run
+        self._simulated_screen = simulated_screen
         self._is_gnome_carousel = self.theme_manager.env_info.ui_mode == "gnome"
 
         self.runner = TaskRunner(
@@ -64,8 +74,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.runner.queueCompleted.connect(self._on_runner_queue_completed)
 
         self._update_window_title()
-        self.resize(960, 660)
-        self.setMinimumSize(760, 540)
+        min_w, min_h = (
+            GNOME_MIN_LAUNCH_SIZE if self._is_gnome_carousel else WM_MIN_LAUNCH_SIZE
+        )
+        self.setMinimumSize(min_w, min_h)
+        self._initial_center_done: bool = False
+        self._last_responsive_state: ResponsiveState | None = None
+        apply_initial_window_geometry(
+            self,
+            is_gnome=self._is_gnome_carousel,
+            simulated_screen=self._simulated_screen,
+        )
 
         icon_path = resolve_asset("images:maneki_neko.png")
         if icon_path.is_file():
@@ -144,39 +163,48 @@ class MainWindow(QtWidgets.QMainWindow):
             self.stack.addWidget(self.packages_page)  # index 3
             root_layout.addWidget(self.stack, stretch=1)
 
-        # 4. Collapsible Embedded TerminalDrawer
-        drawer_wrapper = QtWidgets.QWidget(central)
-        drawer_layout = QtWidgets.QVBoxLayout(drawer_wrapper)
-        drawer_layout.setContentsMargins(24, 4, 24, 8)
-        self.terminal_drawer = TerminalDrawer(self.runner, parent=drawer_wrapper)
-        drawer_layout.addWidget(self.terminal_drawer)
-        root_layout.addWidget(drawer_wrapper)
+        # 4. Collapsible Embedded TerminalDrawer (clamped cleanly to match page width)
+        self.terminal_drawer = TerminalDrawer(self.runner, parent=central)
+        self._drawer_clamp = ContentClamp(
+            child=self.terminal_drawer,
+            max_width=ResponsiveState.content_max_width(self._is_gnome_carousel),
+            parent=central,
+        )
+        self._drawer_clamp.set_horizontal_margins(24, 4, 24, 8)
+        self._drawer_clamp.setVisible(False)
+        root_layout.addWidget(self._drawer_clamp)
+
+        # Keep outer clamp wrapper synced with TerminalDrawer visibility
+        self.runner.queueStarted.connect(lambda _n: self._drawer_clamp.show())
+        self.terminal_drawer.close_btn.clicked.connect(self._drawer_clamp.hide)
 
         # 5. Bottom FooterBar (Visible in WM mode; hidden in GNOME Tour Carousel mode)
         self.footer_bar = QtWidgets.QFrame(central)
         self.footer_bar.setObjectName("FooterBar")
-        footer_layout = QtWidgets.QHBoxLayout(self.footer_bar)
-        footer_layout.setContentsMargins(20, 10, 20, 10)
-        footer_layout.setSpacing(12)
+        self._footer_layout = QtWidgets.QHBoxLayout(self.footer_bar)
+        self._footer_layout.setContentsMargins(20, 10, 20, 10)
+        self._footer_layout.setSpacing(12)
 
-        mode_hint = " [DRY-RUN SIMULATION]" if self.dry_run else ""
-        self.keybind_label = QtWidgets.QLabel(
-            f"WASD / Arrows: Navigate & Switch Source • Space: Toggle • Enter: Continue • Ctrl+T: Theme{mode_hint}",
-            self.footer_bar,
-        )
+        self.keybind_label = ElidingLabel("", self.footer_bar)
         self.keybind_label.setObjectName("KeybindHint")
-        footer_layout.addWidget(self.keybind_label)
-
-        footer_layout.addStretch(1)
+        self._footer_layout.addWidget(self.keybind_label, stretch=1)
 
         self.back_btn = QtWidgets.QPushButton("Back", self.footer_bar)
+        self.back_btn.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Fixed,
+            QtWidgets.QSizePolicy.Policy.Fixed,
+        )
         self.back_btn.clicked.connect(self.go_previous_step)
-        footer_layout.addWidget(self.back_btn)
+        self._footer_layout.addWidget(self.back_btn)
 
         self.primary_btn = QtWidgets.QPushButton("Next Step", self.footer_bar)
         self.primary_btn.setObjectName("PrimaryButton")
+        self.primary_btn.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Fixed,
+            QtWidgets.QSizePolicy.Policy.Fixed,
+        )
         self.primary_btn.clicked.connect(self._on_primary_action)
-        footer_layout.addWidget(self.primary_btn)
+        self._footer_layout.addWidget(self.primary_btn)
 
         self.footer_bar.setVisible(not self._is_gnome_carousel)
         root_layout.addWidget(self.footer_bar)
@@ -193,6 +221,9 @@ class MainWindow(QtWidgets.QMainWindow):
             app.installEventFilter(self.nav_filter)
 
         self._update_footer_buttons()
+        self._apply_responsive_state(
+            ResponsiveState.from_size(self.width(), self.height())
+        )
 
     def _update_window_title(self) -> None:
         env = self.theme_manager.env_info
@@ -277,6 +308,69 @@ class MainWindow(QtWidgets.QMainWindow):
     def show_credits_dialog(self) -> None:
         dlg = CreditsDialog(self)
         dlg.exec()
+
+    def _update_footer_hint(self, state: ResponsiveState) -> None:
+        if state.is_expanded:
+            hint = "WASD / Arrows: Navigate & Switch Source • Space: Toggle • Enter: Continue • Ctrl+T: Theme"
+            suffix = " [DRY-RUN]" if self.dry_run else ""
+        elif state.is_medium:
+            hint = "WASD/Arrows: Nav • Space: Toggle • Enter: Next • Ctrl+T: Theme"
+            suffix = " [DRY-RUN]" if self.dry_run else ""
+        else:
+            hint = "WASD • Space: Toggle • Enter • Ctrl+T: Theme"
+            suffix = " [DRY-RUN]" if self.dry_run else ""
+        self.keybind_label.setText(f"{hint}{suffix}")
+
+    def _apply_responsive_state(self, state: ResponsiveState) -> None:
+        self._last_responsive_state = state
+        self.header_bar.set_responsive_state(state)
+
+        gutter = state.gutter(self._is_gnome_carousel)
+        self._drawer_clamp.set_horizontal_margins(gutter, 4, gutter, 8)
+        self.terminal_drawer.set_responsive_state(state)
+
+        f_horiz = 14 if state.is_compact else 20
+        f_vert = 7 if state.is_short else 10
+        self._footer_layout.setContentsMargins(f_horiz, f_vert, f_horiz, f_vert)
+        self._footer_layout.setSpacing(8 if state.is_compact else 12)
+        self._update_footer_hint(state)
+
+        if self.carousel is not None:
+            self.carousel.set_responsive_state(state)
+        for slide in self.tour_slides:
+            slide.set_responsive_state(state)
+        if self.welcome_page is not None:
+            self.welcome_page.set_responsive_state(state)
+        if self.overview_page is not None:
+            self.overview_page.set_responsive_state(state)
+        self.setup_page.set_responsive_state(state)
+        self.packages_page.set_responsive_state(state)
+
+    def showEvent(self, event: QtGui.QShowEvent | None) -> None:
+        super().showEvent(event)
+        if not self._initial_center_done:
+            self._initial_center_done = True
+            avail = resolve_target_available_geometry(
+                simulated_screen=self._simulated_screen
+            )
+            center_window_on_screen(self, available_geometry=avail)
+
+    def resizeEvent(self, event: QtGui.QResizeEvent | None) -> None:
+        super().resizeEvent(event)
+        state = ResponsiveState.from_size(self.width(), self.height())
+        prev = self._last_responsive_state
+        # Re-dispatch whenever breakpoint tier changes, or width crosses Overview's 860px split,
+        # or height changes enough to adjust TerminalDrawer / slide artwork proportions.
+        if (
+            prev is None
+            or state.width_tier != prev.width_tier
+            or state.height_tier != prev.height_tier
+            or (state.width < 860) != (prev.width < 860)
+            or (state.width < 700) != (prev.width < 700)
+            or abs(state.width - prev.width) >= 24
+            or abs(state.height - prev.height) >= 24
+        ):
+            self._apply_responsive_state(state)
 
     def closeEvent(self, event: QtGui.QCloseEvent | None) -> None:
         app = QtWidgets.QApplication.instance()

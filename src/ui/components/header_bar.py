@@ -11,6 +11,7 @@ from src.core.environment import WM_FONT_MODES
 from src.core.paths import resolve_asset
 from src.core.theme_manager import ThemeManager
 from src.ui.components.adw_carousel import CarouselIndicatorDots
+from src.ui.responsive import ResponsiveState
 
 DEFAULT_STEPS: tuple[str, ...] = (
     "1. Welcome",
@@ -48,8 +49,14 @@ class HeaderStepButton(QtWidgets.QAbstractButton):
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_Hover, True)
 
         self._compact = compact
+        self._pad_x: int = 16 if compact else 22
         self._active_pos: float = 1.0 if self.isChecked() else 0.0
         self._hover_pos: float = 0.0
+
+        self.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Fixed,
+            QtWidgets.QSizePolicy.Policy.Fixed,
+        )
 
         self._active_anim = QtCore.QPropertyAnimation(self, b"activePosition", self)
         self._active_anim.setDuration(150)
@@ -99,12 +106,24 @@ class HeaderStepButton(QtWidgets.QAbstractButton):
         self._hover_anim.setEndValue(0.0)
         self._hover_anim.start()
 
+    def set_horizontal_padding(self, pad_x: int) -> None:
+        new_pad = max(8, int(pad_x))
+        if new_pad != self._pad_x:
+            self._pad_x = new_pad
+            self.updateGeometry()
+            self.update()
+
     def sizeHint(self) -> QtCore.QSize:
-        fm = QtGui.QFontMetrics(self.font())
+        # Measure with bold font metrics so active/non-compact text never clips on the edges
+        font = QtGui.QFont(self.font())
+        font.setBold(True)
+        fm = QtGui.QFontMetrics(font)
         text_w = fm.horizontalAdvance(self.text())
-        pad_x = 22 if not self._compact else 16
         height = 34 if not self._compact else 28
-        return QtCore.QSize(text_w + pad_x, height)
+        return QtCore.QSize(text_w + self._pad_x + 4, height)
+
+    def minimumSizeHint(self) -> QtCore.QSize:
+        return self.sizeHint()
 
     def paintEvent(self, _event: QtGui.QPaintEvent | None) -> None:
         painter = QtGui.QPainter(self)
@@ -280,10 +299,13 @@ class HeaderBar(QtWidgets.QFrame):
         self._syncing_menu: bool = False
 
         is_gnome = self.theme_manager.env_info.ui_mode == "gnome"
+        self._is_gnome = is_gnome
+        self._steps_layout: QtWidgets.QHBoxLayout | None = None
 
         layout = QtWidgets.QHBoxLayout(self)
         layout.setContentsMargins(16, 6 if is_gnome else 8, 16, 6 if is_gnome else 8)
         layout.setSpacing(12)
+        self._root_layout = layout
 
         # Left: App emblem icon (+ Title in WM mode; clean emblem-only in GNOME Tour mode)
         logo_path = resolve_asset("icons:maneki_neko.png")
@@ -319,6 +341,7 @@ class HeaderBar(QtWidgets.QFrame):
             steps_layout = QtWidgets.QHBoxLayout(steps_container)
             steps_layout.setContentsMargins(0, 0, 0, 0)
             steps_layout.setSpacing(8)
+            self._steps_layout = steps_layout
 
             for idx, label in enumerate(steps):
                 btn = HeaderStepButton(label, steps_container)
@@ -345,6 +368,19 @@ class HeaderBar(QtWidgets.QFrame):
         # Keep menu checkmarks synced when ThemeManager changes (e.g. via Ctrl+T)
         self.theme_manager.themeChanged.connect(self._sync_from_theme_manager)
         self.theme_manager.fontChanged.connect(self._sync_from_theme_manager)
+
+    def set_responsive_state(self, state: ResponsiveState) -> None:
+        """Adapt header margins and WM step pill density to the current window size."""
+        horiz = 12 if state.is_compact else 16
+        vert = 4 if state.is_short else (6 if self._is_gnome else 8)
+        self._root_layout.setContentsMargins(horiz, vert, horiz, vert)
+        self._root_layout.setSpacing(8 if state.is_compact else 12)
+
+        if self._steps_layout is not None:
+            self._steps_layout.setSpacing(5 if state.is_compact else 8)
+            pill_pad = 14 if state.is_compact else 22
+            for btn in self._step_buttons:
+                btn.set_horizontal_padding(pill_pad)
 
     def _build_hamburger_menu(self) -> None:
         self.menu.clear()

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from PyQt6 import QtCore, QtGui, QtWidgets
 
+from src.ui.responsive import ResponsiveState
+
 
 def _lerp_color(c1: QtGui.QColor, c2: QtGui.QColor, t: float) -> QtGui.QColor:
     t = max(0.0, min(1.0, float(t)))
@@ -141,7 +143,8 @@ class CarouselNavButton(QtWidgets.QAbstractButton):
         self.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
         self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_Hover, True)
-        self.setFixedSize(40, 40)
+        self._btn_size: int = 40
+        self.setFixedSize(self._btn_size, self._btn_size)
         self.setToolTip("Previous Slide" if self._direction < 0 else "Next Slide")
 
         self._hover_anim = QtCore.QPropertyAnimation(self, b"hoverPosition", self)
@@ -180,8 +183,15 @@ class CarouselNavButton(QtWidgets.QAbstractButton):
         self._hover_anim.setEndValue(0.0)
         self._hover_anim.start()
 
+    def set_button_size(self, size: int) -> None:
+        sz = max(28, int(size))
+        if sz != self._btn_size:
+            self._btn_size = sz
+            self.setFixedSize(sz, sz)
+            self.update()
+
     def sizeHint(self) -> QtCore.QSize:
-        return QtCore.QSize(40, 40)
+        return QtCore.QSize(self._btn_size, self._btn_size)
 
     def paintEvent(self, _event: QtGui.QPaintEvent | None) -> None:
         painter = QtGui.QPainter(self)
@@ -254,6 +264,7 @@ class AdwCarouselWidget(QtWidgets.QWidget):
         self._slides: list[QtWidgets.QWidget] = []
         self._current_index: int = 0
         self._scroll_pos: float = 0.0
+        self._nav_offset: int = 22
 
         # Viewport clipping container for slides
         self.viewport = QtWidgets.QWidget(self)
@@ -354,6 +365,13 @@ class AdwCarouselWidget(QtWidgets.QWidget):
         self.prev_button.raise_()
         self.next_button.raise_()
 
+    def set_responsive_state(self, state: ResponsiveState) -> None:
+        """Resize and inset floating '<' / '>' buttons to reclaim width at compact sizes."""
+        self.prev_button.set_button_size(state.carousel_nav_size)
+        self.next_button.set_button_size(state.carousel_nav_size)
+        self._nav_offset = state.carousel_nav_offset
+        self._layout_slides()
+
     def _layout_slides(self) -> None:
         w = self.width()
         h = self.height()
@@ -372,9 +390,10 @@ class AdwCarouselWidget(QtWidgets.QWidget):
                 slide.setGeometry(x, 0, w, h)
 
         # Position floating '<' and '>' circular overlay buttons vertically centered
+        offset = self._nav_offset
         btn_y = max(12, (h - self.prev_button.height()) // 2)
-        self.prev_button.move(22, btn_y)
-        self.next_button.move(max(22, w - 22 - self.next_button.width()), btn_y)
+        self.prev_button.move(offset, btn_y)
+        self.next_button.move(max(offset, w - offset - self.next_button.width()), btn_y)
         self.prev_button.raise_()
         self.next_button.raise_()
 

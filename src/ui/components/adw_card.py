@@ -9,6 +9,7 @@ from PyQt6 import QtCore, QtGui, QtWidgets
 from src.core.paths import resolve_asset
 from src.ui.components.header_bar import HeaderStepButton
 from src.ui.components.toggle_switch import ToggleSwitch
+from src.ui.responsive import ResponsiveState
 
 if TYPE_CHECKING:
     from src.core.defaults_manager import (
@@ -38,6 +39,10 @@ class SourcePillBar(QtWidgets.QFrame):
     ) -> None:
         super().__init__(parent)
         self.setObjectName("SourcePillContainer")
+        self.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Fixed,
+            QtWidgets.QSizePolicy.Policy.Fixed,
+        )
         self._sources: list[str] = list(sources)
         self._buttons: dict[str, HeaderStepButton] = {}
         self._selected: str = (
@@ -121,10 +126,17 @@ class AdwActionRow(QtWidgets.QFrame):
         self.row_id = row_id or title
         self._title_text = title
         self._subtitle_text = subtitle
+        self._stacked_controls: bool = False
+        self._expand_controls_when_stacked: bool = False
+        self._stack_threshold: int = 510
 
-        root_layout = QtWidgets.QHBoxLayout(self)
-        root_layout.setContentsMargins(14, 10, 14, 10)
-        root_layout.setSpacing(12)
+        self._grid = QtWidgets.QGridLayout(self)
+        self._grid.setContentsMargins(14, 10, 14, 10)
+        self._grid.setHorizontalSpacing(12)
+        self._grid.setVerticalSpacing(8)
+        self._grid.setColumnStretch(0, 0)
+        self._grid.setColumnStretch(1, 1)
+        self._grid.setColumnStretch(2, 0)
 
         # Optional leading icon
         self.icon_label: QtWidgets.QLabel | None = None
@@ -133,25 +145,51 @@ class AdwActionRow(QtWidgets.QFrame):
             self.icon_label.setFixedSize(icon_size, icon_size)
             self.icon_label.setScaledContents(True)
             self.set_icon(icon_path, icon_size)
-            root_layout.addWidget(self.icon_label)
+            self._grid.addWidget(
+                self.icon_label,
+                0,
+                0,
+                1,
+                1,
+                QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter,
+            )
 
-        # Title + Subtitle vertical stack
-        text_col = QtWidgets.QVBoxLayout()
+        # Title + Subtitle vertical stack wrapped in a container widget for clean grid reflow
+        self._text_container = QtWidgets.QWidget(self)
+        self._text_container.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding,
+            QtWidgets.QSizePolicy.Policy.Preferred,
+        )
+        text_col = QtWidgets.QVBoxLayout(self._text_container)
         text_col.setContentsMargins(0, 0, 0, 0)
         text_col.setSpacing(2)
 
-        self.title_label = QtWidgets.QLabel(title, self)
+        self.title_label = QtWidgets.QLabel(title, self._text_container)
         self.title_label.setObjectName("RowTitle")
         self.title_label.setWordWrap(True)
+        self.title_label.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding,
+            QtWidgets.QSizePolicy.Policy.Preferred,
+        )
         text_col.addWidget(self.title_label)
 
-        self.subtitle_label = QtWidgets.QLabel(subtitle, self)
+        self.subtitle_label = QtWidgets.QLabel(subtitle, self._text_container)
         self.subtitle_label.setObjectName("RowSubtitle")
         self.subtitle_label.setWordWrap(True)
+        self.subtitle_label.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding,
+            QtWidgets.QSizePolicy.Policy.Preferred,
+        )
         self.subtitle_label.setVisible(bool(subtitle))
         text_col.addWidget(self.subtitle_label)
 
-        root_layout.addLayout(text_col, stretch=1)
+        self._grid.addWidget(self._text_container, 0, 1, 1, 1)
+
+        # Trailing controls container (SourcePillBar + ToggleSwitch / ActionButton / custom)
+        self._controls_container = QtWidgets.QWidget(self)
+        self._controls_layout = QtWidgets.QHBoxLayout(self._controls_container)
+        self._controls_layout.setContentsMargins(0, 0, 0, 0)
+        self._controls_layout.setSpacing(10)
 
         # Optional SourcePillBar
         self.source_pill_bar: SourcePillBar | None = None
@@ -159,27 +197,140 @@ class AdwActionRow(QtWidgets.QFrame):
             self.source_pill_bar = SourcePillBar(
                 sources=sources,
                 default_source=default_source,
-                parent=self,
+                parent=self._controls_container,
             )
             self.source_pill_bar.sourceChanged.connect(self.sourceChanged.emit)
-            root_layout.addWidget(self.source_pill_bar)
+            self._controls_layout.addWidget(self.source_pill_bar)
 
         # Optional trailing ToggleSwitch
         self.toggle_switch: ToggleSwitch | None = None
         if has_toggle:
-            self.toggle_switch = ToggleSwitch(parent=self, checked=checked)
+            self.toggle_switch = ToggleSwitch(
+                parent=self._controls_container, checked=checked
+            )
             self.toggle_switch.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
             self.toggle_switch.toggled.connect(self.toggled.emit)
-            root_layout.addWidget(self.toggle_switch)
+            self._controls_layout.addWidget(self.toggle_switch)
 
         # Optional trailing action button
         self.action_button: QtWidgets.QPushButton | None = None
         if action_text:
-            self.action_button = QtWidgets.QPushButton(action_text, self)
+            self.action_button = QtWidgets.QPushButton(
+                action_text, self._controls_container
+            )
             self.action_button.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
             self.action_button.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+            self.action_button.setSizePolicy(
+                QtWidgets.QSizePolicy.Policy.Fixed,
+                QtWidgets.QSizePolicy.Policy.Fixed,
+            )
             self.action_button.clicked.connect(self.activated.emit)
-            root_layout.addWidget(self.action_button)
+            self._controls_layout.addWidget(self.action_button)
+
+        self._has_controls = self._controls_layout.count() > 0
+        self._controls_container.setVisible(self._has_controls)
+        if self._has_controls:
+            self._grid.addWidget(
+                self._controls_container,
+                0,
+                2,
+                1,
+                1,
+                QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter,
+            )
+
+    def add_trailing_widget(
+        self,
+        widget: QtWidgets.QWidget,
+        *,
+        expand_when_stacked: bool = False,
+    ) -> None:
+        """Append a trailing widget (e.g. a QComboBox) into the responsive controls slot."""
+        widget.setParent(self._controls_container)
+        self._controls_layout.addWidget(widget)
+        self._expand_controls_when_stacked = (
+            self._expand_controls_when_stacked or expand_when_stacked
+        )
+        if not self._has_controls:
+            self._has_controls = True
+            self._controls_container.setVisible(True)
+            self._apply_controls_placement(self._stacked_controls)
+
+    def _can_stack_controls(self) -> bool:
+        """Return True for wide multi-control rows that benefit from 2-row compact reflow."""
+        if not self._has_controls:
+            return False
+        if self._expand_controls_when_stacked:
+            return True
+        return self.source_pill_bar is not None and (
+            self.toggle_switch is not None or self.action_button is not None
+        )
+
+    def _apply_controls_placement(self, stacked: bool) -> None:
+        if not self._has_controls:
+            return
+        self._stacked_controls = stacked
+        self._grid.removeWidget(self._text_container)
+        self._grid.removeWidget(self._controls_container)
+
+        if stacked:
+            self._grid.addWidget(self._text_container, 0, 1, 1, 2)
+            if self._expand_controls_when_stacked:
+                self._controls_container.setSizePolicy(
+                    QtWidgets.QSizePolicy.Policy.Expanding,
+                    QtWidgets.QSizePolicy.Policy.Fixed,
+                )
+                self._grid.addWidget(self._controls_container, 1, 1, 1, 2)
+            else:
+                self._controls_container.setSizePolicy(
+                    QtWidgets.QSizePolicy.Policy.Fixed,
+                    QtWidgets.QSizePolicy.Policy.Fixed,
+                )
+                self._grid.addWidget(
+                    self._controls_container,
+                    1,
+                    1,
+                    1,
+                    2,
+                    QtCore.Qt.AlignmentFlag.AlignRight
+                    | QtCore.Qt.AlignmentFlag.AlignVCenter,
+                )
+        else:
+            self._grid.addWidget(self._text_container, 0, 1, 1, 1)
+            self._controls_container.setSizePolicy(
+                QtWidgets.QSizePolicy.Policy.Fixed,
+                QtWidgets.QSizePolicy.Policy.Fixed,
+            )
+            self._grid.addWidget(
+                self._controls_container,
+                0,
+                2,
+                1,
+                1,
+                QtCore.Qt.AlignmentFlag.AlignRight
+                | QtCore.Qt.AlignmentFlag.AlignVCenter,
+            )
+
+    def set_responsive_state(self, state: ResponsiveState) -> None:
+        """Adjust padding and optional 2-row control stacking for compact widths."""
+        pad_x = 12 if state.is_compact else 14
+        pad_y = 8 if state.is_short else 10
+        self._grid.setContentsMargins(pad_x, pad_y, pad_x, pad_y)
+        self._grid.setHorizontalSpacing(10 if state.is_compact else 12)
+        if self._can_stack_controls():
+            # Stack wide multi-control rows when compact and narrow
+            should_stack = state.is_compact and (
+                self.width() <= 0 or self.width() < self._stack_threshold
+            )
+            if should_stack != self._stacked_controls:
+                self._apply_controls_placement(should_stack)
+
+    def resizeEvent(self, event: QtGui.QResizeEvent | None) -> None:
+        super().resizeEvent(event)
+        if self._can_stack_controls() and self.width() > 0:
+            should_stack = self.width() < self._stack_threshold
+            if should_stack != self._stacked_controls:
+                self._apply_controls_placement(should_stack)
 
     def set_icon(self, icon_path: str, size: int = 32) -> None:
         if self.icon_label is None:
@@ -326,11 +477,77 @@ class AdwPreferencesGroup(QtWidgets.QWidget):
 
 
 class NoWheelComboBox(QtWidgets.QComboBox):
-    """QComboBox that ignores mouse wheel scrolling so scrolling the page never accidentally changes the selection."""
+    """QComboBox that ignores mouse wheel scrolling, elides long text cleanly, and widens popups."""
 
     def wheelEvent(self, event: QtGui.QWheelEvent | None) -> None:
         if event is not None:
             event.ignore()
+
+    def _bold_font_metrics(self) -> QtGui.QFontMetrics:
+        font = QtGui.QFont(self.font())
+        font.setBold(True)
+        return QtGui.QFontMetrics(font)
+
+    def ideal_width_for_text(self, text: str, has_icon: bool = True) -> int:
+        """Compute logical pixel width needed to display `text` without clipping."""
+        fm = self._bold_font_metrics()
+        text_w = fm.horizontalAdvance(text)
+        icon_w = (self.iconSize().width() + 10) if has_icon else 0
+        # Account for QSS horizontal padding (12px*2), dropdown arrow (~26px), borders & safety margin
+        return text_w + icon_w + 64
+
+    def ideal_width_for_current_text(self) -> int:
+        idx = self.currentIndex()
+        has_icon = idx >= 0 and not self.itemIcon(idx).isNull()
+        return self.ideal_width_for_text(self.currentText(), has_icon=has_icon)
+
+    def showPopup(self) -> None:
+        view = self.view()
+        if view is not None and self.count() > 0:
+            fm = self._bold_font_metrics()
+            max_item_w = 0
+            for i in range(self.count()):
+                icon_w = (self.iconSize().width() + 10) if not self.itemIcon(i).isNull() else 0
+                w = fm.horizontalAdvance(self.itemText(i)) + icon_w + 44
+                if w > max_item_w:
+                    max_item_w = w
+            view.setMinimumWidth(min(520, max(self.width(), max_item_w)))
+        super().showPopup()
+
+    def paintEvent(self, _event: QtGui.QPaintEvent | None) -> None:
+        painter = QtWidgets.QStylePainter(self)
+        opt = QtWidgets.QStyleOptionComboBox()
+        self.initStyleOption(opt)
+
+        # Draw frame, background, and dropdown chevron
+        painter.drawComplexControl(QtWidgets.QStyle.ComplexControl.CC_ComboBox, opt)
+
+        # Compute exact text area inside the edit field and elide cleanly (never hard-cut mid-character)
+        style = self.style()
+        full_text = opt.currentText
+        if style is not None and full_text:
+            edit_rect = style.subControlRect(
+                QtWidgets.QStyle.ComplexControl.CC_ComboBox,
+                opt,
+                QtWidgets.QStyle.SubControl.SC_ComboBoxEditField,
+                self,
+            )
+            icon_allowance = (
+                (opt.iconSize.width() + 8) if not opt.currentIcon.isNull() else 0
+            )
+            avail_text_w = max(24, edit_rect.width() - icon_allowance - 6)
+            fm = self._bold_font_metrics()
+            elided = fm.elidedText(
+                full_text, QtCore.Qt.TextElideMode.ElideRight, avail_text_w
+            )
+            opt.currentText = elided
+            if elided != full_text:
+                self.setToolTip(full_text)
+            elif self.toolTip() == full_text:
+                self.setToolTip("")
+
+        painter.drawControl(QtWidgets.QStyle.ControlElement.CE_ComboBoxLabel, opt)
+        painter.end()
 
 
 class DefaultAppRow(AdwActionRow):
@@ -363,23 +580,62 @@ class DefaultAppRow(AdwActionRow):
         self._candidates: list[DesktopAppEntry] = []
         self._candidates_by_id: dict[str, DesktopAppEntry] = {}
         self._current_entry: DesktopAppEntry | None = None
+        self._stack_threshold = 560
 
         self.app_combo = NoWheelComboBox(self)
         self.app_combo.setObjectName("DefaultAppCombo")
         self.app_combo.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
         self.app_combo.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
         self.app_combo.setIconSize(QtCore.QSize(18, 18))
-        self.app_combo.setMinimumWidth(260)
+        self.app_combo.setMinimumContentsLength(14)
         self.app_combo.setSizeAdjustPolicy(
-            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToContents
+            QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
+        self.app_combo.setMinimumWidth(210)
+        self.app_combo.setMaximumWidth(360)
+        view = self.app_combo.view()
+        if view is not None:
+            view.setTextElideMode(QtCore.Qt.TextElideMode.ElideRight)
 
-        root_layout = self.layout()
-        if isinstance(root_layout, QtWidgets.QHBoxLayout):
-            root_layout.addWidget(self.app_combo)
+        self.add_trailing_widget(self.app_combo, expand_when_stacked=True)
 
         self.refresh_candidates()
         self.app_combo.currentIndexChanged.connect(self._on_combo_index_changed)
+
+    def _sync_combo_width(self) -> None:
+        """Size the dropdown to fit its active label cleanly without crowding the title column."""
+        if self._stacked_controls:
+            self.app_combo.setMinimumWidth(160)
+            self.app_combo.setMaximumWidth(16777215)
+            self.app_combo.setSizePolicy(
+                QtWidgets.QSizePolicy.Policy.Expanding,
+                QtWidgets.QSizePolicy.Policy.Fixed,
+            )
+            return
+
+        self.app_combo.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Preferred,
+            QtWidgets.QSizePolicy.Policy.Fixed,
+        )
+        card_w = self.width() if self.width() > 0 else 680
+        # Allow up to ~50% of the card width (260..380px) so standard labels fit completely untruncated
+        max_inline_w = min(380, max(260, int(card_w * 0.50)))
+        ideal_w = self.app_combo.ideal_width_for_current_text()
+        target_min = max(210, min(ideal_w, max_inline_w))
+        self.app_combo.setMinimumWidth(target_min)
+        self.app_combo.setMaximumWidth(max_inline_w)
+
+    def _apply_controls_placement(self, stacked: bool) -> None:
+        super()._apply_controls_placement(stacked)
+        self._sync_combo_width()
+
+    def set_responsive_state(self, state: ResponsiveState) -> None:
+        super().set_responsive_state(state)
+        self._sync_combo_width()
+
+    def resizeEvent(self, event: QtGui.QResizeEvent | None) -> None:
+        super().resizeEvent(event)
+        self._sync_combo_width()
 
     @property
     def candidates(self) -> list[DesktopAppEntry]:
@@ -402,6 +658,7 @@ class DefaultAppRow(AdwActionRow):
             self.set_icon(self.spec.fallback_icon, 32)
             self.set_subtitle(f"No installed handler found • {self.spec.description}")
             self.app_combo.blockSignals(False)
+            self._sync_combo_width()
             return
 
         self.app_combo.setEnabled(True)
@@ -422,7 +679,7 @@ class DefaultAppRow(AdwActionRow):
             fallback_qicon = QtGui.QIcon(str(resolve_asset(self.spec.fallback_icon)))
             self.app_combo.addItem(
                 fallback_qicon,
-                "Current Default: None (Select App...)",
+                "Current Default: None",
                 userData="",
             )
             self.set_icon(self.spec.fallback_icon, 32)
@@ -445,6 +702,7 @@ class DefaultAppRow(AdwActionRow):
 
         self.app_combo.setCurrentIndex(0)
         self.app_combo.blockSignals(False)
+        self._sync_combo_width()
 
     def _apply_entry_visuals(self, entry: DesktopAppEntry) -> None:
         pix = entry.resolve_pixmap(size=32, fallback_asset=self.spec.fallback_icon)
@@ -471,6 +729,7 @@ class DefaultAppRow(AdwActionRow):
         self.app_combo.setItemData(0, entry.desktop_id)
         self.app_combo.setCurrentIndex(0)
         self.app_combo.blockSignals(False)
+        self._sync_combo_width()
 
         self.sourceChanged.emit(entry.desktop_id)
         self.defaultAppChanged.emit(self.spec.id, entry.desktop_id)

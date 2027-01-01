@@ -10,6 +10,7 @@ from src.core.defaults_manager import DEFAULT_APP_CATEGORIES, DefaultsManager
 from src.core.runner import TaskCommand, TaskRunner
 from src.core.theme_manager import ThemeManager
 from src.ui.components.adw_card import AdwActionRow, AdwPreferencesGroup, DefaultAppRow
+from src.ui.responsive import ContentClamp, ResponsiveState
 
 
 class SetupPage(QtWidgets.QWidget):
@@ -29,17 +30,21 @@ class SetupPage(QtWidgets.QWidget):
             dry_run=self.runner.dry_run
         )
         self.default_app_rows: dict[str, DefaultAppRow] = {}
+        self._action_rows: list[AdwActionRow] = []
+        self._is_gnome = self.theme_manager.env_info.ui_mode == "gnome"
 
         outer = QtWidgets.QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
 
-        scroll = QtWidgets.QScrollArea(self)
-        scroll.setWidgetResizable(True)
+        self.scroll = QtWidgets.QScrollArea(self)
+        self.scroll.setWidgetResizable(True)
         content = QtWidgets.QWidget()
-        layout = QtWidgets.QVBoxLayout(content)
-        horiz_pad = 78 if self.theme_manager.env_info.ui_mode == "gnome" else 32
-        layout.setContentsMargins(horiz_pad, 20, horiz_pad, 24)
-        layout.setSpacing(18)
+        content.setObjectName("ScrollContents")
+        self._content_layout = QtWidgets.QVBoxLayout(content)
+        self._content_layout.setContentsMargins(0, 18, 0, 22)
+        self._content_layout.setSpacing(16)
+        layout = self._content_layout
+        horiz_pad = 78 if self._is_gnome else 32
 
         # Page Header
         title = QtWidgets.QLabel("System Setup & Strata Management", content)
@@ -71,6 +76,7 @@ class SetupPage(QtWidgets.QWidget):
         )
         update_row.activated.connect(self._run_system_update)
         maint_group.add_row(update_row)
+        self._action_rows.append(update_row)
 
         layout.addWidget(maint_group)
 
@@ -116,6 +122,7 @@ class SetupPage(QtWidgets.QWidget):
                 )
             )
             strata_group.add_row(s_row)
+            self._action_rows.append(s_row)
 
         layout.addWidget(strata_group)
 
@@ -156,8 +163,9 @@ class SetupPage(QtWidgets.QWidget):
         )
         qt6ct_row.activated.connect(self._run_open_qt6ct)
         desktop_group.add_row(qt6ct_row)
+        self._action_rows.append(qt6ct_row)
 
-        if self.theme_manager.env_info.ui_mode == "gnome":
+        if self._is_gnome:
             tweaks_row = AdwActionRow(
                 title="Open GNOME Tweaks",
                 subtitle="Change GNOME Shell fonts and GNOME Shell appearance",
@@ -167,6 +175,7 @@ class SetupPage(QtWidgets.QWidget):
             )
             tweaks_row.activated.connect(self._run_open_gnome_tweaks)
             desktop_group.add_row(tweaks_row)
+            self._action_rows.append(tweaks_row)
         else:
             wm_cfg_title, wm_cfg_path = self._resolve_wm_config_info()
             wm_cfg_row = AdwActionRow(
@@ -180,6 +189,7 @@ class SetupPage(QtWidgets.QWidget):
                 lambda p=wm_cfg_path: self._run_edit_wm_config(p)
             )
             desktop_group.add_row(wm_cfg_row)
+            self._action_rows.append(wm_cfg_row)
 
             nwg_row = AdwActionRow(
                 title="Open GTK Theme Settings (nwg-look)",
@@ -190,12 +200,29 @@ class SetupPage(QtWidgets.QWidget):
             )
             nwg_row.activated.connect(self._run_open_nwg_look)
             desktop_group.add_row(nwg_row)
+            self._action_rows.append(nwg_row)
 
         layout.addWidget(desktop_group)
         layout.addStretch(1)
 
-        scroll.setWidget(content)
-        outer.addWidget(scroll)
+        self.content_clamp = ContentClamp(
+            child=content, max_width=ResponsiveState.content_max_width(self._is_gnome)
+        )
+        self.content_clamp.set_horizontal_margins(horiz_pad, 0, horiz_pad, 0)
+        self.scroll.setWidget(self.content_clamp)
+        outer.addWidget(self.scroll)
+
+    def set_responsive_state(self, state: ResponsiveState) -> None:
+        """Adapt SetupPage gutters, vertical padding, and row compact reflow."""
+        horiz = state.gutter(self._is_gnome)
+        self.content_clamp.set_horizontal_margins(horiz, 0, horiz, 0)
+        vert = 12 if state.is_short else 18
+        self._content_layout.setContentsMargins(0, vert, 0, vert + 4)
+
+        for row in self._action_rows:
+            row.set_responsive_state(state)
+        for app_row in self.default_app_rows.values():
+            app_row.set_responsive_state(state)
 
     def refresh_default_apps(self) -> None:
         """Rescan `.desktop` directories and refresh all DefaultAppRow selectors."""

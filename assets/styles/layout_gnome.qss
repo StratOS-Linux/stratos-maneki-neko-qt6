@@ -20,7 +20,8 @@ QScrollArea {
     border: none;
 }
 
-QWidget#ScrollContents {
+QWidget#ScrollContents,
+QWidget#ContentClamp {
     background-color: transparent;
 }
 
@@ -28,7 +29,7 @@ QWidget#ScrollContents {
 QFrame#HeaderBar {
     background-color: palette(base);
     border-bottom: 1px solid palette(mid);
-    min-height: 46px;
+    min-height: 42px;
 }
 
 QLabel#HeaderTitle {

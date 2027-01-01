@@ -6,6 +6,7 @@ from PyQt6 import QtCore, QtGui, QtWidgets
 
 from src.core.paths import resolve_asset
 from src.ui.components.adw_card import AdwActionRow, AdwPreferencesGroup
+from src.ui.responsive import ContentClamp, ResponsivePixmapLabel, ResponsiveState
 
 FEATURE_SLIDES: list[dict[str, str]] = [
     {
@@ -78,17 +79,20 @@ class OverviewPage(QtWidgets.QWidget):
         outer = QtWidgets.QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
 
-        scroll = QtWidgets.QScrollArea(self)
-        scroll.setWidgetResizable(True)
+        self._stacked_split: bool = False
+
+        self.scroll = QtWidgets.QScrollArea(self)
+        self.scroll.setWidgetResizable(True)
         content = QtWidgets.QWidget()
-        layout = QtWidgets.QVBoxLayout(content)
-        layout.setContentsMargins(32, 20, 32, 24)
-        layout.setSpacing(16)
+        content.setObjectName("ScrollContents")
+        self._content_layout = QtWidgets.QVBoxLayout(content)
+        self._content_layout.setContentsMargins(0, 18, 0, 22)
+        self._content_layout.setSpacing(14)
 
         # Top Header
         title = QtWidgets.QLabel("Discover StratOS Features", content)
         title.setObjectName("PageTitle")
-        layout.addWidget(title)
+        self._content_layout.addWidget(title)
 
         subtitle = QtWidgets.QLabel(
             "Select or focus any feature card below (using W/S, ↑/↓, or mouse click) to inspect how StratOS works.",
@@ -96,13 +100,15 @@ class OverviewPage(QtWidgets.QWidget):
         )
         subtitle.setObjectName("PageSubtitle")
         subtitle.setWordWrap(True)
-        layout.addWidget(subtitle)
+        self._content_layout.addWidget(subtitle)
 
-        # Split view: Left = Feature ActionRows, Right = Live Screenshot & Detail Card
-        split_layout = QtWidgets.QHBoxLayout()
-        split_layout.setSpacing(18)
+        # Responsive split view: LeftToRight (>=860px) or TopToBottom (<860px, preview on top)
+        self.split_layout = QtWidgets.QBoxLayout(
+            QtWidgets.QBoxLayout.Direction.LeftToRight
+        )
+        self.split_layout.setSpacing(16)
 
-        # Left column: Feature rows
+        # Feature rows column
         self.features_group = AdwPreferencesGroup(
             title="Key Highlights",
             parent=content,
@@ -122,18 +128,19 @@ class OverviewPage(QtWidgets.QWidget):
             self.features_group.add_row(row)
             self._rows.append(row)
 
-        split_layout.addWidget(self.features_group, stretch=5)
+        self.split_layout.addWidget(self.features_group, stretch=5)
 
-        # Right column: Preview Card
+        # Live Preview Card
         self.preview_card = QtWidgets.QFrame(content)
         self.preview_card.setObjectName("AdwActionRow")
         preview_layout = QtWidgets.QVBoxLayout(self.preview_card)
-        preview_layout.setContentsMargins(18, 18, 18, 18)
-        preview_layout.setSpacing(12)
+        preview_layout.setContentsMargins(16, 16, 16, 16)
+        preview_layout.setSpacing(10)
 
-        self.preview_image = QtWidgets.QLabel(self.preview_card)
-        self.preview_image.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        self.preview_image.setMinimumHeight(210)
+        self.preview_image = ResponsivePixmapLabel(
+            max_size=(360, 220), parent=self.preview_card
+        )
+        self.preview_image.setMinimumHeight(140)
         preview_layout.addWidget(self.preview_image)
 
         self.preview_title = QtWidgets.QLabel(self.preview_card)
@@ -147,15 +154,56 @@ class OverviewPage(QtWidgets.QWidget):
         preview_layout.addWidget(self.preview_details)
 
         preview_layout.addStretch(1)
-        split_layout.addWidget(self.preview_card, stretch=4)
+        self.split_layout.addWidget(self.preview_card, stretch=4)
 
-        layout.addLayout(split_layout)
-        layout.addStretch(1)
+        self._content_layout.addLayout(self.split_layout)
+        self._content_layout.addStretch(1)
 
-        scroll.setWidget(content)
-        outer.addWidget(scroll)
+        self.content_clamp = ContentClamp(
+            child=content, max_width=ResponsiveState.content_max_width(False)
+        )
+        self.content_clamp.set_horizontal_margins(32, 0, 32, 0)
+        self.scroll.setWidget(self.content_clamp)
+        outer.addWidget(self.scroll)
 
         self.select_feature(0)
+
+    def set_responsive_state(self, state: ResponsiveState) -> None:
+        """Reflow feature deck + preview card vertically below 860px and adapt margins."""
+        gutter = state.gutter(is_gnome=False)
+        self.content_clamp.set_horizontal_margins(gutter, 0, gutter, 0)
+        vert = 12 if state.is_short else 18
+        self._content_layout.setContentsMargins(0, vert, 0, vert + 4)
+
+        should_stack = state.width < 860
+        if should_stack != self._stacked_split:
+            self._stacked_split = should_stack
+            self.split_layout.removeWidget(self.features_group)
+            self.split_layout.removeWidget(self.preview_card)
+            if should_stack:
+                self.split_layout.setDirection(
+                    QtWidgets.QBoxLayout.Direction.TopToBottom
+                )
+                self.split_layout.addWidget(self.preview_card, stretch=0)
+                self.split_layout.addWidget(self.features_group, stretch=0)
+            else:
+                self.split_layout.setDirection(
+                    QtWidgets.QBoxLayout.Direction.LeftToRight
+                )
+                self.split_layout.addWidget(self.features_group, stretch=5)
+                self.split_layout.addWidget(self.preview_card, stretch=4)
+
+        if should_stack:
+            img_w = min(420, max(220, state.width - 2 * gutter - 48))
+            img_h = 155 if state.is_short else 185
+            self.preview_image.setMinimumHeight(min(130, img_h))
+            self.preview_image.set_max_size(img_w, img_h)
+        else:
+            self.preview_image.setMinimumHeight(180)
+            self.preview_image.set_max_size(360, 220)
+
+        for row in self._rows:
+            row.set_responsive_state(state)
 
     def eventFilter(
         self, obj: QtCore.QObject | None, event: QtCore.QEvent | None
@@ -175,19 +223,5 @@ class OverviewPage(QtWidgets.QWidget):
         feat = FEATURE_SLIDES[index]
         self.preview_title.setText(feat["title"])
         self.preview_details.setText(feat["details"])
-
-        img_path = resolve_asset(feat["image"])
-        if img_path.is_file():
-            pix = QtGui.QPixmap(str(img_path))
-            if not pix.isNull():
-                self.preview_image.setPixmap(
-                    pix.scaled(
-                        360,
-                        220,
-                        QtCore.Qt.AspectRatioMode.KeepAspectRatio,
-                        QtCore.Qt.TransformationMode.SmoothTransformation,
-                    )
-                )
-                return
-        self.preview_image.setText(feat["title"])
+        self.preview_image.set_image_path(feat["image"], fallback_text=feat["title"])
 
