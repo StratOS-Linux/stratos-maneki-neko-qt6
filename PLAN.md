@@ -463,5 +463,374 @@ Consolidates package IDs, display names, categories, summaries, icon paths, defa
 4. **Phase 4 — Native `QProcess` Package & Stratum Installer:**
    - Wire `InstallDialog` and `installer_worker.py` to the installation scripts with real-time progress bars and collapsible terminal log view.
 5. **Phase 5 — Arch Linux `PKGBUILD` & Multi-Edition Testing:**
-   - Update `PKGBUILD` (`python-pyqt6`, `qt6-wayland`, `qt6ct` in `optdepends`, full `/opt/maneki-neko` installation) and test `--mode gnome` and `--mode wm` across all 5 theme modes.
+   - Update `PKGBUILD` (`python-pyqt6`, `qt6-wayland`, `qt6-svg`, `qt6ct` in `optdepends`, full `/opt/maneki-neko` installation) and test `--mode gnome` and `--mode wm` across all 5 theme modes.
 
+---
+
+## 8. Packaging & Automated `PKGBUILD` Dependencies Reference
+
+Mirrored from `requirements.txt` for use when generating the automated Arch / StratOS `PKGBUILD`.
+
+### 8.1 Python Dependency
+- **Only third-party Python package:** `PyQt6>=6.6.0` (verified with `PyQt6 6.12.0` / `PyQt6-Qt6 6.12.0` / `PyQt6-sip 13.13.0`).
+- All other imports in `src/` and `test_env/` are strictly Python standard library modules (`argparse`, `configparser`, `copy`, `dataclasses`, `json`, `os`, `pathlib`, `re`, `shutil`, `subprocess`, `sys`, `tempfile`, `typing`).
+- **Minimum Python version:** `>= 3.10`.
+- On Arch / StratOS Linux, use the system package `python-pyqt6` instead of `pip`.
+
+### 8.2 Suggested `PKGBUILD` `depends` & `optdepends`
+
+```bash
+depends=(
+    'python>=3.10'
+    'python-pyqt6'
+    'qt6-wayland'   # Wayland platform plugin (GNOME, Hyprland, Niri, SwayFX)
+    'qt6-svg'       # SVG icon rendering (stratmacs.svg, stratvim.svg, hicolor SVGs)
+    'qt6ct'         # System-wide Qt6 color palette sync & SetupPage config launcher
+    'gnome-tweaks'  # GNOME Shell font & appearance launcher on SetupPage
+    'bash'          # Executes src/scripts/installscripts/*.sh
+    'polkit'        # Provides pkexec for privileged pacman / AUR / brl actions
+    'xdg-utils'     # Provides xdg-mime and xdg-open (default apps & WM configs)
+    'pacman'        # System updates and package installation
+)
+
+optdepends=(
+    'bedrock-linux: fetch/remove Arch, Fedora, and Ubuntu strata (brl)'
+    'flatpak: install Flatpak apps and scan Flatpak .desktop exports'
+    'yay: build and batch-install AUR packages via privileged_batch_installer.py'
+    'glib2: sync GNOME Shell interface font via gsettings'
+    'nwg-look: launch GTK theme settings from SetupPage (WM editions)'
+    'kitty: optional terminal fallback for interactive TUI scripts'
+    'foot: optional terminal fallback for interactive TUI scripts'
+    'alacritty: optional terminal fallback for interactive TUI scripts'
+    'gnome-terminal: optional terminal fallback for interactive TUI scripts'
+    'ptyxis: optional terminal fallback for interactive TUI scripts'
+    'xterm: final terminal fallback for interactive TUI scripts'
+)
+```
+
+*(Note: `detect_preferred_terminal()` also checks `kgx`, `wezterm`, `xfce4-terminal`, and `konsole` before falling back to `xterm`.)*
+
+
+
+---
+
+## 9. Responsive UI Architecture & Resolution-Aware Launch Geometry *(Implemented)*
+
+> **Goal:** Eliminate all UI element overlaps/clipping down to minimum window sizes (`680×500` GNOME, `640×480` WM), keep full-screen/maximized layouts readable via a centered max-width content clamp (`AdwClamp` pattern), and launch at an ergonomic, non-intrusive size across `1280×800` VMs, laptops, standard desktops, and HiDPI displays — while keeping the window freely resizable by the user.
+
+### 9.1 Breakpoint System & Reusable Responsive Primitives
+- **`ResponsiveState` (`src/ui/responsive.py`):**
+  - **Width tiers:** `compact` (`< 780px`), `medium` (`780–919px`), `expanded` (`≥ 920px`).
+  - **Height tiers:** `short` (`< 580px`), `regular` (`≥ 580px`).
+  - Dynamically adjusts page gutters (`54 / 64 / 78px` GNOME; `16 / 24 / 32px` WM), floating `<` / `>` carousel nav button diameters (`34 / 36 / 40px`) and insets (`10 / 14 / 22px`), vertical margins, and `OverviewPage` reflow (`LeftToRight` at `≥ 860px`, `TopToBottom` with preview card on top below `860px`).
+- **`FlowLayout` (`src/ui/components/flow_layout.py`):** Wrapping `QLayout` with `hasHeightForWidth()` and optional centered row alignment — powers `PackagesPage` category filter pills (1 row when wide, 2 crisp rows when narrow) and `GnomeTourSlide` Slide 0 quick-action links.
+- **`ContentClamp` (`src/ui/responsive.py`):** Libadwaita `AdwClamp` equivalent capping centered reading width to `980px` (GNOME) / `1040px` (WM) when maximized or full-screen tiled, while keeping scrollbars pinned to the window's outer edge.
+- **`ResponsivePixmapLabel` & `ElidingLabel` (`src/ui/responsive.py`):** Aspect-ratio-preserving HiDPI artwork scaling for `GnomeTourSlide` and `OverviewPage`, plus right-eliding labels for `FooterBar` keybind hints and console status so text never overlaps sibling buttons.
+- **Component Hardening:**
+  - `HeaderStepButton` implements `minimumSizeHint()` with bold font metrics and `Fixed` size policy so category/step pills never crush.
+  - `PackagesPage` top filter bar uses 3 semantic rows (Title + Flatpak scope toggle; Expanding search bar + Reset/Clear; `FlowLayout` category pills).
+  - `AdwActionRow` supports 2-row compact control stacking; `DefaultAppRow` uses `NoWheelComboBox` with content-aware inline width (`~50%` card width up to `380px`), custom `QStylePainter` `ElideRight` rendering, auto-widened popups, and full-width row-2 stacking below `560px`.
+  - `CreditsDialog` sizes proportionally relative to `MainWindow` clamped to screen bounds.
+
+### 9.2 Resolution-Aware Launch Sizing ("Proportional Clamped Viewport") & Wayland/X11 Placement
+Implemented in `src/core/window_geometry.py` and wired into `src/main.py` & `src/ui/main_window.py`:
+- Queries `QScreen.availableGeometry()` (logical DIPs — excludes panels/Waybar and handles HiDPI scaling automatically) and sizes to **`64%` width × `72%` height**, clamped to edition bounds (`680×500 .. 980×660` GNOME; `640×480 .. 1040×700` WM) with an aspect-ratio guardrail `[1.30, 1.55]`:
+  - **`1024×768` (Tiny VM):** `~680×523` (GNOME) / `~655×503` (WM)
+  - **`1280×800` (Default StratOS VM):** **`~819×553`** (~44% of total screen area; avoids GNOME Mutter's ~80% auto-maximize threshold)
+  - **`1366×768` (Laptop):** `~821×530`
+  - **`1920×1080` / `2560×1440` / `4K @ 200%` / Ultrawide:** caps cleanly at **`980×660`** (GNOME) / **`1040×700`** (WM)
+- **User-First Window Freedom:** Never calls `setFixedSize()`; users can resize, toggle floating ↔ tiled, or maximize freely.
+- **Wayland & X11 Placement:**
+  - `src/main.py` sets `app.setDesktopFileName("maneki-neko")` (deterministic Wayland `app_id`) and supports `--simulate-screen WxH` for testing VM launch geometry on larger monitors.
+  - Pre-show `resize(w, h)` sends the exact initial `xdg_toplevel` size to Wayland compositors; one-shot `center_window_on_screen()` centers on X11/XWayland in `showEvent()`.
+  - Recommended size-agnostic floating + center rules for StratOS default WM dotfiles:
+    - **Hyprland:** `windowrulev2 = float, class:^(maneki-neko)$` + `windowrulev2 = center, class:^(maneki-neko)$`
+    - **SwayFX:** `for_window [app_id="maneki-neko"] floating enable, move position center`
+    - **Niri:** `window-rule { match app-id="^maneki-neko$"; open-floating true; }`
+
+---
+
+## 10. Detachable Right-Side Console & Non-Modal Progress Dialog *(Implemented)*
+
+> **Goal:** Replace the bottom-mounted `TerminalDrawer` with a **right-side dockable installation console** that detaches into a **non-modal floating `QDialog`** (and re-docks back into the side pane) without interrupting running `TaskRunner` queues or losing log output — inheriting 100% of `ThemeManager`'s active `QPalette`, QSS styling, and typography.
+
+### 10.1 Single-Widget Reparenting Architecture
+Avoids `QDockWidget` Wayland drag/styling artifacts by reparenting one stateful `ConsolePanel` widget seamlessly between two hosts:
+
+```mermaid
+flowchart TD
+    TR["TaskRunner\n(QProcess signals)"] --> CP["ConsolePanel (src/ui/components/terminal_drawer.py)\n• Backward-compatible alias: TerminalDrawer = ConsolePanel\n• Vertical layout: Header (Detach/Dock, Close) + Status/Progress + TerminalLogView + Clear/Cancel\n• Zero log loss across detach/re-dock"]
+
+    CP <-->|"dock_console()"| SD["ConsoleSideDock\nRight pane of MainWindow QSplitter#MainContentSplitter\n(resizable 260–520px, hidden when idle/detached)"]
+    CP <-->|"detach_console()"| CD["ConsoleDialog (src/ui/dialogs/console_dialog.py)\n• Non-modal child QDialog (auto-floats on Wayland)\n• Inherits QApplication palette, QSS & font\n• Re-polishes live on ThemeManager themeChanged / fontChanged"]
+
+    TM["ThemeManager"] -.->|"Live palette + QSS + font"| SD & CD & CP
+```
+
+### 10.2 Layout, Controls, Styling & Responsive Behavior
+- **Adaptive Dock vs. Auto-Detach:**
+  - Starting a task or toggling the console (`Ctrl+J` or `HeaderBar` pill / hamburger menu) opens **docked on the right** when `MainWindow.width() >= 900px`, and **auto-detaches into `ConsoleDialog`** when `< 900px` (e.g., `1280×800` VM at `~819×553`).
+  - Shrinking a docked window below `760px` automatically detaches the console so the main pane is never cramped.
+- **Split Window-Level vs. Content-Pane-Level `ResponsiveState`:**
+  - `MainWindow` dispatches full window size to `HeaderBar`/`FooterBar`, and dispatches the **left `QSplitter` pane width** to pages whenever the window resizes, the console docks/undocks, or the splitter handle is dragged — guaranteeing zero UI overlaps while the console is docked.
+- **Safe Close & Live Status Pill:**
+  - Closing `ConsoleDialog` (`×` or `Esc`) or clicking `Close` hides the console without cancelling running tasks or destroying `ConsolePanel`.
+  - `HeaderBar` displays a clickable live status pill (`Console (2/3)` / `Console (Done)`) whenever tasks run or logs exist so users can reopen the console in one click.
+- **Scoped Keyboard Navigation (`src/ui/navigation_filter.py`):**
+  - `Ctrl+T` (cycle theme) and `Ctrl+J` (toggle console) work globally across `MainWindow` and `ConsoleDialog`.
+  - Page/row keys (`WASD`, arrows, `Space`, `Enter`, `Esc`) are scoped to `MainWindow` so pressing `Esc` in `ConsoleDialog` hides the dialog without navigating `MainWindow` backwards.
+- **Cohesive Styling (`layout_gnome.qss` & `layout_wm.qss`):**
+  - Added palette-only QSS rules for `QDialog#ConsoleDialog`, `QFrame#ConsoleSideDock`, `QFrame#ConsolePanel`, `QSplitter#MainContentSplitter::handle`, `QProgressBar#ConsoleProgressBar`, and `QPushButton#ConsoleToolButton`.
+- **Automated Verification Suites:**
+  - `test_env/test_responsive_layout.py` — launch geometry matrix, `FlowLayout`, `ContentClamp`, and programmatic zero-overlap / zero-pill-crush / zero-horizontal-overflow audit across `640×480` through `1920×1080` in GNOME & Hyprland editions.
+  - `test_env/test_console_detach.py` — live `QProcess` streaming across `docked → detached → safe-close → HeaderBar reopen → re-dock`, `1280×800` VM auto-detach, narrow-window auto-undock, live `ConsoleDialog` theme inheritance, and `Ctrl+J` / `Esc` scoping.
+
+
+---
+
+## 11. Single-`pkexec` Privileged Batch Orchestrator Plan *(Implemented)*
+
+> **Problem:** `pkexec` uses Polkit's `auth_admin` rule by default (which never caches authorization across invocations). Installing a mix of Pacman, system-wide Flatpak, and AUR packages via `yay --sudo pkexec` currently triggers **2–4 separate Polkit password prompts** (`pacmanPackageInstaller.sh`, `yay` repo `makedepends`, `yay` `pacman -U`, `yay` `pacman -D`, and `flatpakPackageInstaller.sh --system`).
+>
+> **Goal:** Guarantee **at most 1 Polkit password prompt per installation batch** — regardless of how many Pacman, system-wide Flatpak, and AUR packages are selected — while preserving full `yay` dependency resolution (repo + recursive AUR dependencies), non-root `makepkg` builds, `/tmp` vs `~/.cache` build directory selection, and live output streaming in `ConsolePanel`.
+
+### 11.1 Architecture Overview
+
+Instead of invoking `pkexec` separately per package type or per `yay` internal `pacman` call, `TaskRunner.build_package_tasks()` consolidates all privileged work into **one single `pkexec` Python orchestrator** (`src/scripts/installscripts/privileged_batch_installer.py`), while leaving purely user-level tasks unprivileged (0 prompts):
+
+```mermaid
+flowchart TD
+    TR["TaskRunner.build_package_tasks()"] --> Priv{"Any root work?\n(Pacman OR System Flatpak OR AUR)"}
+    TR --> UserTasks["Unprivileged User Tasks (0 prompts)\n• Per-user Flatpaks (--user)\n• Custom scripts (StratVIM, StratMacs)"]
+
+    Priv -- "Yes (1 single pkexec prompt)" --> Orch["pkexec python3 privileged_batch_installer.py\n(Runs as EUID == 0; resolves invoking user via PKEXEC_UID)"]
+
+    Orch --> Step1["Step 1: Pacman Batch (as root)\npacmanPackageInstaller.sh <pacman_pkgs...>"]
+    Step1 --> Step2["Step 2: System Flatpaks (as root)\nflatpakPackageInstaller.sh <app_ids...> (--system)"]
+    Step2 --> Step3["Step 3: AUR Batch via yay\n1. Start ephemeral Unix socket bridge (pacman-only allowlist + SO_PEERCRED)\n2. Drop privileges (runuser -u <user>) -> yay -S --builddir ... --batchinstall --sudo <bridge>\n3. yay builds as non-root; pacman calls route over bridge to root parent (0 extra prompts)\n4. Destroy socket, bridge & temp build dir in finally/signal handler"]
+```
+
+### 11.2 How the Ephemeral `pacman`-Only Bridge Works Safely
+Because `makepkg` strictly forbids running as root, the root orchestrator must drop privileges back to the regular user to run `yay`, while still allowing `yay` to install missing repo `makedepends`/`depends` and batch-install built `.pkg.tar.*` archives without prompting for a password again:
+
+1. **Authentic Invoking User Lookup:**
+   - The orchestrator reads `PKEXEC_UID` (injected by `pkexec` itself, never trusted from CLI args) and resolves `(username, uid, gid, home_dir)` via `pwd.getpwuid()`.
+2. **Scoped Temporary Build Directory & Kernel Lockfile (`flock`):**
+   - Checks free space on `/tmp` (`shutil.disk_usage("/tmp").free >= 3 GiB`):
+     - If sufficient space exists: creates `/tmp/maneki-neko-aur/run-<pid>/`.
+     - Otherwise (e.g., low-RAM VM `tmpfs`): falls back to `<user_home>/.cache/maneki-neko/aur-builds/run-<pid>/`.
+   - Sets ownership of the run directory to `uid:gid` so non-root `yay` / `makepkg` can write freely.
+   - Immediately acquires a non-blocking exclusive kernel lock (`fcntl.flock(LOCK_EX | LOCK_NB)`) on `<run_dir>/run.lock` for the lifetime of the orchestrator process (see Section 11.3 for crash/power-failure cleanup).
+3. **Hardened Ephemeral Unix Domain Socket (`pacman`-Only Allowlist):**
+   - Creates a temporary directory (`/run/user/<uid>/...` or `/tmp/maneki-neko-bridge-<pid>`, mode `0700`, owned by `uid:gid`) holding a Unix domain socket `pacman.sock` and a tiny executable client script `pacman_bridge.py` (`0755`).
+   - A daemon thread inside the root orchestrator accepts connections on `pacman.sock` and enforces **two strict security checks** on every request:
+     1. **Kernel peer credential check (`SO_PEERCRED`):** Rejects any connection whose `peer_uid != target_uid` (prevents any other local user from contacting the socket).
+     2. **Strict command allowlist:** Only allows executing **`/usr/bin/pacman`** (`argv[0]` must be `"pacman"` or `"/usr/bin/pacman"`). Any other binary or shell invocation is immediately rejected with exit code `126`.
+   - When `yay` calls `<pacman_bridge.py> pacman -S --asdeps ...` or `<pacman_bridge.py> pacman -U ...`, the root parent executes `["/usr/bin/pacman", *args]` directly (inheriting live stdout/stderr so progress streams immediately into `ConsolePanel`) and returns the exact exit code to `yay`.
+4. **Privilege-Dropped `yay` Execution:**
+   - Runs as the invoking user via `runuser -u <username> --` with `HOME=<user_home>` and `XDG_CACHE_HOME=<user_home>/.cache`:
+     ```bash
+     yay -S \
+       --builddir "$BUILD_DIR" \
+       --batchinstall \
+       --cleanafter \
+       --noconfirm --needed \
+       --sudo "$BRIDGE_SCRIPT" --sudoflags "" \
+       --sudoloop=false \
+       --answerclean None --answerdiff None --answeredit None \
+       --noremovemake \
+       --mflags "--skippgpcheck" \
+       <aur_pkgs...>
+     ```
+5. **Guaranteed Teardown & Cancel Handling:**
+   - Installs `SIGTERM` / `SIGINT` handlers that forward termination to active child processes and always runs `finally:` cleanup removing `pacman.sock`, `pacman_bridge.py`, and `BUILD_DIR`.
+
+### 11.3 Failure Modes, Partial Builds & Orphaned `.cache` Recovery
+
+Because `~/.cache` persists across reboots (unlike RAM-backed `/tmp`), interrupting a multi-package AUR installation can leave gigabytes of half-built `src/` trees or already-compiled `.pkg.tar.zst` archives behind unless every failure mode is explicitly handled:
+
+| Scenario | What Happens to Built / Partial Files in `.cache` | Recovery & Cleanup Strategy |
+| :--- | :--- | :--- |
+| **1. Network drop, timeout, or build error on App 3 (after Apps 1 & 2 already built)** | `yay -S --batchinstall` exits non-zero *before* installing Apps 1 & 2, leaving valid `.pkg.tar.*` archives for Apps 1 & 2 inside `run-<pid>/` alongside App 3's failed `src/` tree. | **Best-Effort Salvage + Full Cleanup:** Because the orchestrator is still inside its single root session (and the run was **not** user-cancelled), it scans `run-<pid>/<pkg>/` for complete, valid `.pkg.tar.*` archives belonging to the requested AUR targets (excluding `.part` / `*-debug-*` unless requested), installs those already-built packages immediately via `pacman -U --noconfirm --needed`, reports clearly in `ConsolePanel` which packages succeeded vs. failed (e.g., *"Installed 2 already-built package(s); 1 failed — retry just the failed package"*), and then deletes `run-<pid>/` completely in `finally:`. **Zero wasted compile time and zero leftover disk usage.** |
+| **2. User clicks `Cancel` in `ConsolePanel`** | `TaskRunner.cancel()` sends `SIGTERM` to the orchestrator while packages may be downloading or compiling. | **Graceful Cancel + Immediate Wipe:** The orchestrator's `SIGTERM` handler sets `cancelled = True`, terminates the child `yay`/`makepkg` build (avoiding `SIGKILL` during any active `pacman` write so `/var/lib/pacman/db.lck` is never corrupted), skips best-effort salvage (respecting the user's intent to abort), and deletes `run-<pid>/` + `pacman.sock` in `finally:`. |
+| **3. User closes `MainWindow` mid-installation** | Closing the window abruptly could orphan child processes or leave partial files. | **Quit Confirmation Guard:** `MainWindow.closeEvent()` checks `self.runner.is_running`. If tasks are active, it prompts the user (*"An installation is currently running. Closing will cancel the remaining tasks and clean up temporary build files. Quit anyway?"*). On confirmation, it runs graceful cancellation + cleanup before exiting. |
+| **4. Power failure, VM crash, or `SIGKILL`** | `finally:` and `SIGTERM` handlers **never execute** — leaving `run-<old_pid>/` (including `src/`, `pkg/`, and `.pkg.tar.*`) stranded on disk inside `~/.cache/maneki-neko/aur-builds/`. | **Automatic `flock`-Based Orphan Garbage Collector:** Because every run holds an exclusive Linux kernel `fcntl.flock` on `run-<pid>/run.lock`, the kernel **automatically releases the lock** on crash, `SIGKILL`, or reboot (immune to PID reuse bugs!). Both **at Maneki Neko startup** (fast non-blocking sweep) and **at the start of every new batch install**, a sweeper scans `~/.cache/maneki-neko/aur-builds/run-*` and `/tmp/maneki-neko-aur/run-*`: any folder whose `run.lock` can be acquired non-blockingly (`LOCK_EX | LOCK_NB`) is guaranteed dead/orphaned and is **automatically deleted** via `shutil.rmtree()`, reclaiming 100% of wasted space. |
+
+#### Summary of Safety Invariants
+- **Never leaks `.cache` storage permanently:** Normal exits, partial failures, user cancels, AND hard power cuts all converge back to zero leftover build directories.
+- **Never throws away completed compiles on a flaky 3rd package:** Partial build failures salvage already-built `.pkg.tar.*` packages within the same single `pkexec` session before wiping the build directory.
+- **Never leaves a stale `pacman` lock (`db.lck`):** Graceful cancellation terminates build phases immediately but waits for any in-flight `pacman` commit to finish cleanly before shutting down.
+
+### 11.4 Prompt Count Summary
+
+| User Selection | Password Prompts |
+| :--- | :---: |
+| User-only Flatpaks (`Flatpaks System-Wide` OFF) + StratVIM/StratMacs | **0** |
+| Pacman only | **1** |
+| System-wide Flatpak only | **1** |
+| AUR only (any number of packages, including missing `makedepends` & recursive AUR deps) | **1** |
+| **Pacman + System-wide Flatpak + multiple AUR packages + StratVIM** | **1** |
+
+### 11.5 File-by-File Implementation Plan
+
+| File | Action | Details |
+| :--- | :--- | :--- |
+| `src/scripts/installscripts/privileged_batch_installer.py` | **Create** | Pure stdlib Python 3 orchestrator invoked via `pkexec`. Runs `--pacman` (via `pacmanPackageInstaller.sh`), `--flatpak-system` (via `flatpakPackageInstaller.sh`), and `--aur` (via privilege-dropped `yay` + `SO_PEERCRED` `pacman`-only Unix socket bridge). Includes `fcntl.flock` lockfile, stale orphan GC sweeper, partial-build `.pkg.tar.*` salvage on non-cancelled errors, and graceful `SIGTERM`/`SIGINT` cleanup. |
+| [`src/core/runner.py`](file:///home/aadi/stratos-maneki-neko-qt6/src/core/runner.py) | **Update** | Update `TaskRunner.build_package_tasks()` to group all privileged targets (`pacman`, `system_wide_flatpak=True` flatpaks, and `aur`) into **one** `TaskCommand(requires_root=True)` calling `privileged_batch_installer.py`, followed by any unprivileged user tasks (`system_wide_flatpak=False` flatpaks and `script` installers). Expose `cleanup_orphaned_aur_caches()` for non-blocking startup sweep. |
+| [`src/ui/main_window.py`](file:///home/aadi/stratos-maneki-neko-qt6/src/ui/main_window.py) | **Update** | Trigger non-blocking `cleanup_orphaned_aur_caches()` on startup and add a confirmation prompt in `closeEvent()` if `self.runner.is_running` is True so users don't accidentally abandon an active install. |
+| [`src/scripts/installscripts/aurPackageInstaller.sh`](file:///home/aadi/stratos-maneki-neko-qt6/src/scripts/installscripts/aurPackageInstaller.sh) | **Keep** | Keep working as a standalone CLI script for direct manual use. |
+| [`test_env/test_full_app.py`](file:///home/aadi/stratos-maneki-neko-qt6/test_env/test_full_app.py) | **Update** | Update `build_package_tasks()` assertions to verify: (a) mixed Pacman + System Flatpak + AUR produces **1** `pkexec` batch task + user script tasks, (b) user-only Flatpak + script produces **0** root tasks, (c) Unix socket bridge `SO_PEERCRED` & `pacman`-only allowlist validation, and (d) `flock` orphan sweeper deletes unlocked dead `run-*` dirs while sparing actively locked ones. |
+
+### 11.6 Complementary Distro-Level Enhancement (Phase 5 `PKGBUILD`)
+When building the Arch/StratOS `PKGBUILD`, optionally ship `/usr/share/polkit-1/actions/org.stratos.manekineko.policy` with `<allow_active>auth_admin_keep</allow_active>` for `/opt/maneki-neko/src/scripts/installscripts/privileged_batch_installer.py` so even separate operations triggered back-to-back (e.g., *System Update* → *Install Software*) reuse the cached 5-minute Polkit authorization.
+
+
+---
+
+## 12. Per-App Progress Tracking & Animated Loop Progress Plan *(Implemented)*
+
+> **Problem:** Because all privileged installs (`pacman`, `--system` Flatpak, and `aur`) now run inside a single consolidated `pkexec` batch task (`total = 1`), the console's progress bar sits frozen at `0/1` (`0%`) during the entire download/compile/install lifecycle and only jumps to `100%` at the very end. Long AUR builds (`makepkg`, `git clone`, `ninja`) also lack an active looping motion cue, making the app appear stalled.
+>
+> **Goal:** Give users immediate, trustworthy visual feedback at every moment by combining:
+> 1. A **custom palette-aware `AnimatedProgressBar`** with a **smooth looping indeterminate animation** during active builds/unknown-duration phases and an **active shimmer overlay** on partial determinate progress (`1/3`, `2/3`, ...).
+> 2. A **per-app / per-task live progress checklist** inside `ConsolePanel` showing each app's icon/spinner state (`Queued`, `Downloading…`, `Building…`, `Built`, `Installing…`, `Installed ✓`, `Failed ✗`) in real time.
+> 3. A **lightweight structured telemetry channel (`@@PROGRESS ...`)** from the installer scripts to `TaskRunner`, cleanly stripped from the monospace log view.
+
+---
+
+### 12.1 Target Console UX Layout
+
+```text
+┌────────────────────────────────────────────────────────┐
+│ Installation Console                 [Dock ↙] [Close]  │
+│ Building GSConnect (AUR)…                              │
+│ [━━━━━━━━━━━▒▒▒░░░░░░░░░░░░░░░░░]  1 / 3               │  <- Determinate + looping shimmer!
+│                                                        │
+│ ┌────────────────────────────────────────────────────┐ │
+│ │ ✓  Mozilla Firefox (Pacman)            Installed   │ │  <- Per-app live checklist
+│ │ ◐  GSConnect (AUR)                     Building…   │ │     (animated spinner on active item)
+│ │ ○  ONLYOFFICE Desktop Editors (Flatpak) Queued     │ │
+│ └────────────────────────────────────────────────────┘ │
+│                                                        │
+│ ▾ Output Logs                                          │  <- Collapsible raw monospace logs
+│ ┌────────────────────────────────────────────────────┐ │
+│ │ ==> Building & batch-installing 1 AUR package...   │ │
+│ │ ==> Making package: gnome-shell-extension-gs...    │ │
+│ └────────────────────────────────────────────────────┘ │
+│ [Clear]                                       [Cancel] │
+└────────────────────────────────────────────────────────┘
+```
+
+- **When a single indeterminate task runs** (e.g., *Update System*, *Fetch Ubuntu Stratum*, *Add Flathub*, or a 1-app AUR build): the progress bar runs a **continuous smooth looping sweep animation** until completion, then transitions smoothly to `100%`!
+- **When multiple apps are queued** (e.g., 3 apps across Pacman + AUR + Flatpak):
+  - Each app appears immediately in the **Task Progress List** in `Queued` state as soon as the user clicks **Install Selected**.
+  - As App 1 finishes, the overall bar smoothly animates to `33%` (`1 / 3`) **while continuing a subtle looping shimmer sweep** as long as App 2 is actively building or installing — so the bar **never looks frozen**.
+  - When all apps complete, the animation stops cleanly at `100%`.
+
+---
+
+### 12.2 Structured Progress Telemetry (`@@PROGRESS` Protocol)
+
+```mermaid
+flowchart LR
+    subgraph Scripts["Installer Scripts (Live Subprocess Output)"]
+        PBI["privileged_batch_installer.py\n(monitors pacman, flatpak, yay lines)"]
+        PAC["pacmanPackageInstaller.sh\n(emits per-pkg start/done/fail)"]
+        FP["flatpakPackageInstaller.sh\n(emits per-app start/pct/done/fail)"]
+    end
+
+    subgraph Core["TaskRunner (src/core/runner.py)"]
+        LB["Line-buffered stdout parser\n• Extracts '@@PROGRESS {...}' JSON\n• Strips markers from raw logs\n• Emits appProgressUpdated(dict)"]
+    end
+
+    subgraph UI["ConsolePanel (src/ui/components/terminal_drawer.py)"]
+        BAR["AnimatedProgressBar\n(QPainter loop sweep + determinate fill)"]
+        LIST["TaskProgressList\n(Per-app rows with animated QPainter spinner)"]
+        LOG["TerminalLogView\n(Clean monospace logs, no raw JSON markers)"]
+    end
+
+    Scripts --> LB
+    LB -->|"appProgressUpdated(event)"| BAR & LIST
+    LB -->|"outputReceived(clean_text)"| LOG
+```
+
+#### Non-Negotiable Output & Error Integrity Rule
+- **Never mask or swallow subprocess output into dots (`...`) or asterisks (`***`):** Every underlying tool (`pacman`, `yay`, `makepkg`, `flatpak`, `brl`) MUST stream its **complete, unfiltered stdout and stderr** directly to `ConsolePanel`'s `TerminalLogView` with `set -o pipefail` and exact exit-code propagation (`proc.wait()`).
+- Any line-monitoring wrapper (such as `privileged_batch_installer.py` observing `yay` lines to detect `Making package:` / `Retrieving sources...`) MUST **tee/forward every line verbatim** without filtering or dropping errors, and ONLY inspect lines side-by-side to emit additive `@@PROGRESS` events.
+- Visual motion during long builds/downloads comes strictly from the UI (`AnimatedProgressBar` loop sweep + `StatusSpinner`), never from fake console dots.
+
+#### Event Schema (Single JSON Line Prefixed with `@@PROGRESS `)
+```json
+{"target": "gnome-shell-extension-gsconnect", "source": "aur", "phase": "building", "state": "running", "percent": null, "detail": "Building from AUR..."}
+```
+
+| Field | Values | Meaning |
+| :--- | :--- | :--- |
+| `target` | Package target ID (e.g. `"firefox"`, `"vscodium-bin"`, `"org.onlyoffice.desktopeditors"`) | Matches the pre-seeded app entry in `TaskProgressList` |
+| `source` | `"pacman"`, `"flatpak"`, `"aur"`, `"script"`, `"system"` | Package/task category |
+| `phase` | `"queued"`, `"downloading"`, `"building"`, `"built"`, `"installing"`, `"done"`, `"failed"`, `"skipped"` | Granular stage shown on the right of the app row |
+| `state` | `"queued"`, `"running"`, `"done"`, `"failed"`, `"skipped"` | Drives row icon (`○`, animated spinner `◐`, `✓`, `✗`, `⊘`) and overall completion count |
+| `percent` | `0..100` or `null` | When numeric (e.g., Flatpak download `%`), advances sub-progress; when `null`, activates smooth looping pulse |
+| `detail` | Short human-readable status (e.g., `"Compiling…"`, `"Downloading 48%"`, `"Installed"`) | Displayed on the row and console status header |
+
+#### How Each Installer Emits Per-App Progress
+1. **`pacmanPackageInstaller.sh`:**
+   - Before each `$pkg`: emits `phase="installing", state="running", detail="Installing via Pacman…"`.
+   - After `$pkg`: emits `phase="done", state="done", percent=100, detail="Installed"` (or `state="failed"`).
+2. **`flatpakPackageInstaller.sh`:**
+   - Before each `$pkg`: emits `phase="installing", state="running", detail="Installing via Flatpak…"`.
+   - Optionally inspects percentage tokens (`NN%`) from Flatpak output for live `percent` updates, then emits `state="done"` / `state="failed"`.
+3. **`privileged_batch_installer.py` (for `yay` AUR batches):**
+   - Streams `yay` stdout/stderr line-by-line (while still forwarding every line immediately to `sys.stdout` for `ConsolePanel`'s log view) and detects key `makepkg` / `yay` / `pacman` lifecycle transitions:
+     - `==> Making package: <pkg>` → `phase="building", state="running", detail="Building…"`
+     - `==> Retrieving sources...` → `phase="downloading", state="running", detail="Downloading sources…"`
+     - `==> Starting build()...` / `==> Entering fakeroot environment...` → `phase="building", state="running", detail="Compiling…"` / `"Packaging…"`
+     - `==> Finished making: <pkg>` → `phase="built", state="running", detail="Built — waiting for install"`
+     - `PacmanBridgeServer` invoking `pacman -U ...` → transitions built targets to `phase="installing", state="running", detail="Installing built package…"`
+     - After `yay` succeeds (or partial salvage installs built archives) → marks installed targets `state="done", percent=100, detail="Installed"` and failed targets `state="failed"`.
+4. **Custom User Scripts & Setup Tasks (`StratVIM`, `StratMacs`, `pacman -Syu`, `brl fetch`, `Add Flathub`):**
+   - `TaskCommand` carries an optional `items: list[TaskItemSpec]` metadata list (`display_name`, `target`, `source`).
+   - `TaskRunner` automatically emits synthetic `running` on `taskStarted` and `done`/`failed` on `taskFinished` for any task items that didn't emit explicit `@@PROGRESS` events — so **dry-run mode, custom scripts, and SetupPage actions all get per-item spinners and animated progress automatically**!
+
+---
+
+### 12.3 Custom Palette-Aware UI Components
+
+1. **`AnimatedProgressBar` (`src/ui/components/progress_widgets.py`):**
+   - Custom `QPainter` widget (replaces static `QProgressBar#ConsoleProgressBar`) using strictly `QPalette` roles (`window`, `mid`, `highlight`, `bright-text`) so it inherits every theme (`System qt6ct`, `TokyoNight`, `Gruvbox`) automatically.
+   - **Modes:**
+     - **Idle (`0%`):** Clean empty rounded track (`10px` height).
+     - **Indeterminate Loop (`set_indeterminate(True)`):** Smooth `30 FPS` continuous sweeping pill (`32%` track width) travelling smoothly across the track (`1.3s` cycle) — zero stuttering, crisp rounded corners matching GNOME (`5px`) / WM (`3px`).
+     - **Determinate + Active Pulse (`0% < value < 100%` while running):** Smoothly eases filled width (`OutCubic`) to the current completion fraction AND draws a subtle translucent highlight pulse travelling across the filled segment while active, stopping cleanly at `100%`.
+     - **Pause timer when hidden/idle:** `QTimer` only ticks while actively running and visible (0% idle CPU usage!).
+2. **`TaskProgressRow` & `TaskProgressList` (`src/ui/components/progress_widgets.py`):**
+   - Compact list widget inside `ConsolePanel` (max height `145px` with smooth vertical scroll when > 4 apps are queued; hidden when idle/cleared).
+   - Each `TaskProgressRow` renders:
+     - **Leading `StatusSpinner` (`16×16` `QPainter`):** Smoothly rotating 270° arc in `palette(highlight)` when `state == "running"`; crisp `✓` (`highlight`), `✗` (`#f7768e` / `WindowText`), `○` (`mid`) for `done` / `failed` / `queued`.
+     - **App Name + Source Pill/Tag:** e.g. **`LibreWolf`** `AUR` (elided safely via `ElidingLabel`).
+     - **Right-aligned Phase Label:** e.g. `Building…`, `Downloading 62%`, `Installed`, `Failed`.
+   - Shares a **single** lightweight `QTimer` (30 FPS) across all active spinners & `AnimatedProgressBar` so CPU usage stays negligible even with 10+ apps!
+3. **Collapsible Output Logs Toggle inside `ConsolePanel`:**
+   - Adds a compact header toggle (`▾ Output Logs` / `▸ Output Logs`) right above `TerminalLogView` so users who prefer a clean progress-only view can collapse the raw terminal output while keeping the per-app progress list visible (expanded by default when docked/detached).
+
+---
+
+### 12.4 File-by-File Implementation Roadmap
+
+#### Phase 1 — Telemetry Protocol & `TaskRunner` Line-Buffered Parser
+1. Define `TaskItemSpec` (app display name, target ID, source) on `TaskCommand` in [`src/core/runner.py`](file:///home/aadi/stratos-maneki-neko-qt6/src/core/runner.py).
+2. Add line-buffered `@@PROGRESS ` parsing in `TaskRunner._on_ready_read()`, emitting `appProgressUpdated(dict)` and `itemsQueued(list[TaskItemSpec])` while stripping `@@PROGRESS ` lines from `outputReceived`.
+3. Populate `items` in `TaskRunner.build_package_tasks()` and Setup/Flatpak-repo tasks so `ConsolePanel` knows every queued app's friendly display name immediately on start (and simulate realistic phased progress in `--dry-run` mode too!).
+4. Emit `@@PROGRESS ` markers from [`pacmanPackageInstaller.sh`](file:///home/aadi/stratos-maneki-neko-qt6/src/scripts/installscripts/pacmanPackageInstaller.sh), [`flatpakPackageInstaller.sh`](file:///home/aadi/stratos-maneki-neko-qt6/src/scripts/installscripts/flatpakPackageInstaller.sh), and [`privileged_batch_installer.py`](file:///home/aadi/stratos-maneki-neko-qt6/src/scripts/installscripts/privileged_batch_installer.py) (including live `yay`/`makepkg` phase detection and partial-salvage completion events).
+
+#### Phase 2 — `AnimatedProgressBar`, `TaskProgressList` & `ConsolePanel` Integration
+1. Create `src/ui/components/progress_widgets.py` with `AnimatedProgressBar` (indeterminate loop + determinate active shimmer), `StatusSpinner`, `TaskProgressRow`, and `TaskProgressList`.
+2. Integrate `AnimatedProgressBar`, `TaskProgressList`, and the collapsible `▾ Output Logs` toggle into [`src/ui/components/terminal_drawer.py`](file:///home/aadi/stratos-maneki-neko-qt6/src/ui/components/terminal_drawer.py), keeping backward-compatible `.progress_bar` / `.log_view` attributes and updating `HeaderBar`'s live status pill with per-app progress (e.g., `Installing (1/3)`).
+3. Add minimal palette-only QSS rules in [`layout_gnome.qss`](file:///home/aadi/stratos-maneki-neko-qt6/assets/styles/layout_gnome.qss) and [`layout_wm.qss`](file:///home/aadi/stratos-maneki-neko-qt6/assets/styles/layout_wm.qss) for `TaskProgressList` and the log toggle header.
+
+#### Phase 3 — Automated & Visual Verification
+1. Add unit & integration tests verifying:
+   - `TaskRunner` strips `@@PROGRESS ` lines from `log_view` (handling chunked partial lines cleanly) and emits structured `appProgressUpdated` events.
+   - `AnimatedProgressBar` enters looping indeterminate mode during builds, updates smoothly on per-app completion (`1/3` → `2/3` → `3/3`), and stops its timer on completion/hide.
+   - `TaskProgressList` tracks per-app states (`queued` → `building` → `installing` → `done` / `failed`) accurately across multi-app batches and reparenting (`docked` ↔ `detached`).
+   - Visual offscreen screenshot verification across GNOME & WM editions (dark & light themes) with multiple queued/building/completed apps.

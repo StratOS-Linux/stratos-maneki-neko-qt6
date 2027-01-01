@@ -3,13 +3,23 @@
 from __future__ import annotations
 
 from pathlib import Path
+import shutil
 
 from PyQt6 import QtWidgets
 
 from src.core.defaults_manager import DEFAULT_APP_CATEGORIES, DefaultsManager
+from src.core.flatpak_repos import (
+    FlatpakRemoteSpec,
+    build_add_remotes_task,
+    get_missing_remotes,
+    is_flatpak_available,
+    load_flatpak_remotes,
+)
+from src.core.paths import load_user_settings
 from src.core.runner import TaskCommand, TaskRunner
 from src.core.theme_manager import ThemeManager
 from src.ui.components.adw_card import AdwActionRow, AdwPreferencesGroup, DefaultAppRow
+from src.ui.responsive import ContentClamp, ResponsiveState
 
 
 class SetupPage(QtWidgets.QWidget):
@@ -29,17 +39,26 @@ class SetupPage(QtWidgets.QWidget):
             dry_run=self.runner.dry_run
         )
         self.default_app_rows: dict[str, DefaultAppRow] = {}
+        self._action_rows: list[AdwActionRow] = []
+        self._is_gnome = self.theme_manager.env_info.ui_mode == "gnome"
+        self._flatpak_remotes: list[FlatpakRemoteSpec] = load_flatpak_remotes()
+        self._missing_flatpak_remotes: list[FlatpakRemoteSpec] = []
+        self._flatpak_system_wide: bool = bool(
+            load_user_settings().get("install_flatpaks_system_wide", True)
+        )
 
         outer = QtWidgets.QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
 
-        scroll = QtWidgets.QScrollArea(self)
-        scroll.setWidgetResizable(True)
+        self.scroll = QtWidgets.QScrollArea(self)
+        self.scroll.setWidgetResizable(True)
         content = QtWidgets.QWidget()
-        layout = QtWidgets.QVBoxLayout(content)
-        horiz_pad = 78 if self.theme_manager.env_info.ui_mode == "gnome" else 32
-        layout.setContentsMargins(horiz_pad, 20, horiz_pad, 24)
-        layout.setSpacing(18)
+        content.setObjectName("ScrollContents")
+        self._content_layout = QtWidgets.QVBoxLayout(content)
+        self._content_layout.setContentsMargins(0, 18, 0, 22)
+        self._content_layout.setSpacing(16)
+        layout = self._content_layout
+        horiz_pad = 78 if self._is_gnome else 32
 
         # Page Header
         title = QtWidgets.QLabel("System Setup & Strata Management", content)
@@ -71,6 +90,19 @@ class SetupPage(QtWidgets.QWidget):
         )
         update_row.activated.connect(self._run_system_update)
         maint_group.add_row(update_row)
+        self._action_rows.append(update_row)
+
+        self.flatpak_repos_row = AdwActionRow(
+            title="Flatpak Repositories",
+            subtitle="Configure Flathub and curated Flatpak repositories",
+            icon_path="images:flatpak.png",
+            action_text="Add Flathub",
+            parent=maint_group,
+        )
+        self.flatpak_repos_row.activated.connect(self._run_add_flatpak_repos)
+        maint_group.add_row(self.flatpak_repos_row)
+        self._action_rows.append(self.flatpak_repos_row)
+        self.refresh_flatpak_repo_status()
 
         layout.addWidget(maint_group)
 
@@ -116,6 +148,7 @@ class SetupPage(QtWidgets.QWidget):
                 )
             )
             strata_group.add_row(s_row)
+            self._action_rows.append(s_row)
 
         layout.addWidget(strata_group)
 
@@ -156,8 +189,9 @@ class SetupPage(QtWidgets.QWidget):
         )
         qt6ct_row.activated.connect(self._run_open_qt6ct)
         desktop_group.add_row(qt6ct_row)
+        self._action_rows.append(qt6ct_row)
 
-        if self.theme_manager.env_info.ui_mode == "gnome":
+        if self._is_gnome:
             tweaks_row = AdwActionRow(
                 title="Open GNOME Tweaks",
                 subtitle="Change GNOME Shell fonts and GNOME Shell appearance",
@@ -167,6 +201,7 @@ class SetupPage(QtWidgets.QWidget):
             )
             tweaks_row.activated.connect(self._run_open_gnome_tweaks)
             desktop_group.add_row(tweaks_row)
+            self._action_rows.append(tweaks_row)
         else:
             wm_cfg_title, wm_cfg_path = self._resolve_wm_config_info()
             wm_cfg_row = AdwActionRow(
@@ -180,6 +215,7 @@ class SetupPage(QtWidgets.QWidget):
                 lambda p=wm_cfg_path: self._run_edit_wm_config(p)
             )
             desktop_group.add_row(wm_cfg_row)
+            self._action_rows.append(wm_cfg_row)
 
             nwg_row = AdwActionRow(
                 title="Open GTK Theme Settings (nwg-look)",
@@ -190,18 +226,97 @@ class SetupPage(QtWidgets.QWidget):
             )
             nwg_row.activated.connect(self._run_open_nwg_look)
             desktop_group.add_row(nwg_row)
+            self._action_rows.append(nwg_row)
 
         layout.addWidget(desktop_group)
         layout.addStretch(1)
 
-        scroll.setWidget(content)
-        outer.addWidget(scroll)
+        self.content_clamp = ContentClamp(
+            child=content, max_width=ResponsiveState.content_max_width(self._is_gnome)
+        )
+        self.content_clamp.set_horizontal_margins(horiz_pad, 0, horiz_pad, 0)
+        self.scroll.setWidget(self.content_clamp)
+        outer.addWidget(self.scroll)
+
+    def set_responsive_state(self, state: ResponsiveState) -> None:
+        """Adapt SetupPage gutters, vertical padding, and row compact reflow."""
+        horiz = state.gutter(self._is_gnome)
+        self.content_clamp.set_horizontal_margins(horiz, 0, horiz, 0)
+        vert = 12 if state.is_short else 18
+        self._content_layout.setContentsMargins(0, vert, 0, vert + 4)
+
+        for row in self._action_rows:
+            row.set_responsive_state(state)
+        for app_row in self.default_app_rows.values():
+            app_row.set_responsive_state(state)
 
     def refresh_default_apps(self) -> None:
         """Rescan `.desktop` directories and refresh all DefaultAppRow selectors."""
         self.defaults_manager.scan_applications(force=True)
         for row in self.default_app_rows.values():
             row.refresh_candidates()
+
+    def refresh_flatpak_repo_status(
+        self,
+        system_wide: bool | None = None,
+        configured_override: set[str] | None = None,
+    ) -> list[FlatpakRemoteSpec]:
+        """Update the Flatpak Repositories row based on `data/flatpak_repos.json` and active scope."""
+        if system_wide is not None:
+            self._flatpak_system_wide = system_wide
+
+        scope_flag = "--system" if self._flatpak_system_wide else "--user"
+        btn = self.flatpak_repos_row.action_button
+
+        if configured_override is None and not is_flatpak_available() and not self.runner.dry_run:
+            self._missing_flatpak_remotes = []
+            self.flatpak_repos_row.set_subtitle(
+                "Flatpak is not installed on this system"
+            )
+            if btn is not None:
+                btn.setText("Unavailable")
+                btn.setEnabled(False)
+            return []
+
+        missing = get_missing_remotes(
+            self._flatpak_remotes,
+            system_wide=self._flatpak_system_wide,
+            configured_override=configured_override,
+        )
+        self._missing_flatpak_remotes = missing
+
+        if not missing:
+            configured_names = ", ".join(
+                r.name for r in self._flatpak_remotes if r.enabled_by_default
+            ) or "Flathub"
+            self.flatpak_repos_row.set_subtitle(
+                f"Configured ({scope_flag}): {configured_names}"
+            )
+            if btn is not None:
+                btn.setText("Configured")
+                btn.setEnabled(False)
+            return []
+
+        missing_names = ", ".join(r.name for r in missing)
+        self.flatpak_repos_row.set_subtitle(
+            f"Missing ({scope_flag}): {missing_names}"
+        )
+        if btn is not None:
+            btn.setText(
+                f"Add {missing[0].name}"
+                if len(missing) == 1
+                else f"Add Repos ({len(missing)})"
+            )
+            btn.setEnabled(True)
+        return missing
+
+    def _run_add_flatpak_repos(self) -> None:
+        task = build_add_remotes_task(
+            self._missing_flatpak_remotes,
+            system_wide=self._flatpak_system_wide,
+        )
+        if task is not None:
+            self._enqueue_and_start(task)
 
     def _resolve_wm_config_info(self) -> tuple[str, str]:
         edition = self.theme_manager.env_info.edition.lower()
@@ -258,11 +373,22 @@ class SetupPage(QtWidgets.QWidget):
         )
 
     def _run_open_gnome_tweaks(self) -> None:
+        tweaks_path = shutil.which("gnome-tweaks") or "/usr/bin/gnome-tweaks"
+        system_python = "/usr/bin/python3"
+        # `/usr/bin/gnome-tweaks` is a Python script (`#!/usr/bin/env python3`) requiring
+        # system PyGObject (`gi`/`gtweak`); invoke with `/usr/bin/python3` when available
+        # so pyenv/venv/conda shims never hijack it.
+        if Path(system_python).is_file() and Path(tweaks_path).is_file():
+            program = system_python
+            args = [tweaks_path]
+        else:
+            program = tweaks_path
+            args = []
         self._enqueue_and_start(
             TaskCommand(
                 title="Launch GNOME Tweaks",
-                program="gnome-tweaks",
-                args=[],
+                program=program,
+                args=args,
                 requires_root=False,
             )
         )

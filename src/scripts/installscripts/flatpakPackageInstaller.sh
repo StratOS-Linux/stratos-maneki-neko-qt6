@@ -1,6 +1,10 @@
 #!/bin/bash
 # flatpakPackageInstaller.sh
-# Usage: flatpakPackageInstaller.sh <pkg1> <pkg2> ...
+# Usage:
+#   System-wide: pkexec bash flatpakPackageInstaller.sh <app_id1> <app_id2> ...
+#   Per-user:    bash flatpakPackageInstaller.sh <app_id1> <app_id2> ...
+
+set -o pipefail
 
 if [ "$#" -eq 0 ]; then
     echo "No packages specified. Usage: $0 <pkg1> <pkg2> ..." >&2
@@ -8,52 +12,53 @@ if [ "$#" -eq 0 ]; then
 fi
 
 if ! command -v flatpak &> /dev/null; then
-    echo "flatpak is not available. Please install flatpak first." >&2
+    echo "[ERROR] flatpak is not available. Please install flatpak first." >&2
     exit 1
 fi
 
-export TOTAL_PACKAGES=$#
-export FAILED_PACKAGES=""
-export SUCCESS_COUNT=0
-export PACKAGES=("$@")
+TOTAL_PACKAGES=$#
+FAILED_PACKAGES=()
+SUCCESS_COUNT=0
+PACKAGES=("$@")
 
 if [ "$EUID" -eq 0 ]; then
     INSTALL_SCOPE="--system"
     SCOPE_DESC="system-wide"
-    echo "==> Running with root privileges - installing flatpaks system-wide..."
+    echo "==> Running with root privileges — installing Flatpaks system-wide (--system)..."
 else
     INSTALL_SCOPE="--user"
     SCOPE_DESC="user-only"
-    echo "==> Running as user - installing flatpaks for current user only..."
+    echo "==> Running as user — installing Flatpaks for current user only (--user)..."
 fi
 
-echo "==> Starting flatpak package installation for $TOTAL_PACKAGES packages ($SCOPE_DESC)..."
+echo "==> Starting Flatpak installation for $TOTAL_PACKAGES package(s) ($SCOPE_DESC)..."
 
-progress_char="*"
+emit_progress() {
+    local target="$1" phase="$2" state="$3" detail="$4" percent="$5"
+    printf '@@PROGRESS {"target":"%s","source":"flatpak","phase":"%s","state":"%s","percent":%s,"detail":"%s"}\n' \
+        "$target" "$phase" "$state" "$percent" "$detail"
+}
+
 package_index=1
-
 for pkg in "${PACKAGES[@]}"; do
     echo -e "\n==> Installing package $package_index/$TOTAL_PACKAGES: $pkg ($SCOPE_DESC)"
-    if flatpak install flathub $INSTALL_SCOPE --noninteractive --assumeyes "$pkg" 2>&1 | while IFS= read -r line; do
-        printf "%s" "$progress_char"
-        if [[ "$line" == *"error"* || "$line" == *"failed"* || "$line" == *"not found"* || "$line" == *"Error"* ]]; then
-            echo -e "\n$line" >&2
-        fi
-    done; then
-        echo -e "\n[OK] $pkg installed successfully ($SCOPE_DESC)."
+    emit_progress "$pkg" "installing" "running" "Installing ($SCOPE_DESC)..." "null"
+    if flatpak install flathub "$INSTALL_SCOPE" --noninteractive --assumeyes "$pkg"; then
+        echo "[OK] $pkg installed successfully ($SCOPE_DESC)."
+        emit_progress "$pkg" "done" "done" "Installed" "100"
         SUCCESS_COUNT=$((SUCCESS_COUNT + 1))
     else
-        echo -e "\n[ERROR] Failed to install $pkg ($SCOPE_DESC)" >&2
-        FAILED_PACKAGES="${FAILED_PACKAGES}${package_index}"
+        echo "[ERROR] Failed to install $pkg ($SCOPE_DESC)" >&2
+        emit_progress "$pkg" "failed" "failed" "Install failed" "null"
+        FAILED_PACKAGES+=("$pkg")
     fi
     package_index=$((package_index + 1))
 done
 
-if [ -z "$FAILED_PACKAGES" ]; then
-    echo -e "\n==> All $TOTAL_PACKAGES flatpak packages installed successfully ($SCOPE_DESC)!"
+if [ "${#FAILED_PACKAGES[@]}" -eq 0 ]; then
+    echo -e "\n==> All $TOTAL_PACKAGES Flatpak package(s) installed successfully ($SCOPE_DESC)!"
     exit 0
 else
-    echo -e "\n==> Partial or complete failure ($SUCCESS_COUNT/$TOTAL_PACKAGES installed)."
+    echo -e "\n==> Partial or complete failure ($SUCCESS_COUNT/$TOTAL_PACKAGES installed; failed: ${FAILED_PACKAGES[*]})." >&2
     exit 1
 fi
-

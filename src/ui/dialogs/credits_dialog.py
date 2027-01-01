@@ -5,6 +5,7 @@ from __future__ import annotations
 from PyQt6 import QtCore, QtGui, QtWidgets
 
 from src.core.paths import load_json_data, resolve_asset
+from src.core.window_geometry import resolve_target_available_geometry
 from src.ui.components.adw_card import AdwActionRow, AdwPreferencesGroup
 
 
@@ -14,8 +15,8 @@ class CreditsDialog(QtWidgets.QDialog):
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("About StratOS & Credits")
-        self.resize(620, 540)
         self.setModal(True)
+        self._apply_responsive_size(parent)
 
         data = load_json_data("contributors.json")
 
@@ -125,4 +126,28 @@ class CreditsDialog(QtWidgets.QDialog):
         close_btn.clicked.connect(self.accept)
         btn_row.addWidget(close_btn)
         root_layout.addLayout(btn_row)
+
+    def _apply_responsive_size(self, parent: QtWidgets.QWidget | None) -> None:
+        """Size proportionally relative to parent window and clamp within screen bounds."""
+        avail = resolve_target_available_geometry()
+        if parent is not None and parent.width() > 0 and parent.height() > 0:
+            target_w = round(parent.width() * 0.78)
+            target_h = round(parent.height() * 0.82)
+        else:
+            target_w = 600
+            target_h = 520
+
+        max_w = min(640, max(420, avail.width() - 64))
+        max_h = min(560, max(360, avail.height() - 80))
+        w = max(min(460, max_w), min(target_w, max_w))
+        h = max(min(400, max_h), min(target_h, max_h))
+        self.setMinimumSize(min(420, w), min(360, h))
+        self.resize(w, h)
+
+        platform = (QtGui.QGuiApplication.platformName() or "").lower()
+        if "wayland" not in platform and parent is not None:
+            parent_geo = parent.frameGeometry()
+            x = parent_geo.x() + max(0, (parent_geo.width() - w) // 2)
+            y = parent_geo.y() + max(0, (parent_geo.height() - h) // 2)
+            self.move(x, y)
 

@@ -1,0 +1,35 @@
+# StratOS Maneki Neko (PyQt6 Edition) — Python Requirements
+# Install in a virtualenv with: pip install -r requirements.txt
+# On Arch / StratOS Linux, prefer the system package: sudo pacman -S python-pyqt6
+
+# Core Python dependency (all other imports use the Python standard library)
+# Requires Python >= 3.10
+# Last verified environment: PyQt6 6.12.0 (PyQt6-Qt6 6.12.0, PyQt6-sip 13.13.0)
+PyQt6>=6.6.0
+
+# -----------------------------------------------------------------------------
+# Non-PyPI / System Dependencies (install via pacman / distro package manager)
+#
+# Core runtime / important dependencies (StratOS / Arch Linux):
+#   - python            (>= 3.10)
+#   - python-pyqt6      (alternative to pip PyQt6 above)
+#   - qt6-wayland       (Wayland platform plugin for Hyprland / Niri / SwayFX / GNOME)
+#   - qt6-svg           (needed to render .svg app icons like stratmacs.svg / stratvim.svg)
+#   - qt6ct             (system-wide Qt6 color palette sync & launchable from SetupPage)
+#   - gnome-tweaks      (GNOME Shell font & appearance launcher on SetupPage)
+#   - bash              (runs installer scripts in src/scripts/installscripts/)
+#   - polkit            (provides `pkexec` for privileged pacman / AUR / brl actions)
+#   - xdg-utils         (provides `xdg-mime` and `xdg-open` for default apps & WM configs)
+#   - pacman            (system updates & package installation)
+#
+# Optional / feature-specific:
+#   - bedrock-linux     (provides `brl` for fetching/removing strata on SetupPage)
+#   - flatpak           (Flatpak app installs & Flathub support)
+#   - yay               (AUR helper used by privileged_batch_installer.py & aurPackageInstaller.sh)
+#   - glib2             (provides `gsettings` for GNOME Shell font sync)
+#   - nwg-look          (optional GTK theme launcher on SetupPage in WM editions)
+#   - Terminal emulator (fallback launcher for interactive scripts: kgx,
+#                        gnome-terminal, ptyxis, kitty, alacritty, foot, wezterm,
+#                        xfce4-terminal, konsole, or xterm)
+# -----------------------------------------------------------------------------
+

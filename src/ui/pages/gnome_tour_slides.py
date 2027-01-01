@@ -7,7 +7,9 @@ from typing import Callable, Sequence
 from PyQt6 import QtCore, QtGui, QtWidgets
 
 from src.core.paths import resolve_asset
+from src.ui.components.flow_layout import FlowLayout
 from src.ui.components.header_bar import HeaderStepButton
+from src.ui.responsive import ResponsivePixmapLabel, ResponsiveState
 
 
 class GnomeTourSlide(QtWidgets.QWidget):
@@ -27,24 +29,21 @@ class GnomeTourSlide(QtWidgets.QWidget):
         self._image_path = image_path
         self._image_size = image_size
 
-        root = QtWidgets.QVBoxLayout(self)
-        root.setContentsMargins(88, 20, 88, 28)
-        root.setSpacing(0)
+        self._root = QtWidgets.QVBoxLayout(self)
+        self._root.setContentsMargins(88, 20, 88, 28)
+        self._root.setSpacing(0)
 
-        root.addStretch(2)
+        self._root.addStretch(2)
 
-        # 1. Centered Hero Illustration / Feature Artwork
-        self.image_label = QtWidgets.QLabel(self)
-        self.image_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        self.image_label.setFixedSize(image_size[0], image_size[1])
+        # 1. Centered Hero Illustration / Feature Artwork (scales smoothly without fixed-size clipping)
+        self.image_label = ResponsivePixmapLabel(max_size=image_size, parent=self)
         self._load_artwork()
-        root.addWidget(
-            self.image_label,
-            0,
-            QtCore.Qt.AlignmentFlag.AlignHCenter,
-        )
+        self._root.addWidget(self.image_label)
 
-        root.addSpacing(24)
+        self._img_gap = QtWidgets.QSpacerItem(
+            0, 22, QtWidgets.QSizePolicy.Policy.Minimum, QtWidgets.QSizePolicy.Policy.Fixed
+        )
+        self._root.addSpacerItem(self._img_gap)
 
         # 2. Bold Centered Title — spans full width (no layout-item AlignCenter clipping)
         self.title_label = QtWidgets.QLabel(title, self)
@@ -58,11 +57,11 @@ class GnomeTourSlide(QtWidgets.QWidget):
             QtWidgets.QSizePolicy.Policy.Expanding,
             QtWidgets.QSizePolicy.Policy.Minimum,
         )
-        root.addWidget(self.title_label)
+        self._root.addWidget(self.title_label)
 
-        root.addSpacing(8)
+        self._root.addSpacing(8)
 
-        # 3. Centered Subtitle / Body Caption inside a horizontal centering row
+        # 3. Centered Subtitle / Body Caption (bounded to <=560px, shrinks cleanly on compact screens)
         body_row = QtWidgets.QHBoxLayout()
         body_row.setContentsMargins(0, 0, 0, 0)
         body_row.addStretch(1)
@@ -73,24 +72,34 @@ class GnomeTourSlide(QtWidgets.QWidget):
             QtCore.Qt.AlignmentFlag.AlignHCenter | QtCore.Qt.AlignmentFlag.AlignTop
         )
         self.body_label.setWordWrap(True)
-        self.body_label.setFixedWidth(560)
+        self.body_label.setMaximumWidth(560)
         self.body_label.setMinimumHeight(58)
         self.body_label.setSizePolicy(
-            QtWidgets.QSizePolicy.Policy.Fixed,
+            QtWidgets.QSizePolicy.Policy.Expanding,
             QtWidgets.QSizePolicy.Policy.MinimumExpanding,
         )
-        body_row.addWidget(self.body_label)
+        body_row.addWidget(self.body_label, stretch=100)
         body_row.addStretch(1)
-        root.addLayout(body_row)
+        self._root.addLayout(body_row)
 
-        # 4. Optional Subtle Quick-Action Pills (on Slide 0 Welcome Hero)
+        # 4. Optional Subtle Quick-Action Pills (on Slide 0 Welcome Hero, wraps cleanly via FlowLayout)
+        self._pills_gap: QtWidgets.QSpacerItem | None = None
         if action_pills:
-            root.addSpacing(16)
+            self._pills_gap = QtWidgets.QSpacerItem(
+                0,
+                14,
+                QtWidgets.QSizePolicy.Policy.Minimum,
+                QtWidgets.QSizePolicy.Policy.Fixed,
+            )
+            self._root.addSpacerItem(self._pills_gap)
             pills_container = QtWidgets.QWidget(self)
-            pills_layout = QtWidgets.QHBoxLayout(pills_container)
-            pills_layout.setContentsMargins(0, 4, 0, 4)
-            pills_layout.setSpacing(10)
-            pills_layout.addStretch(1)
+            pills_layout = FlowLayout(
+                pills_container,
+                margin=4,
+                h_spacing=10,
+                v_spacing=8,
+                alignment=QtCore.Qt.AlignmentFlag.AlignHCenter,
+            )
 
             for label, callback in action_pills:
                 btn = HeaderStepButton(label, pills_container, compact=True)
@@ -98,25 +107,37 @@ class GnomeTourSlide(QtWidgets.QWidget):
                 btn.clicked.connect(lambda _checked=False, cb=callback: cb())
                 pills_layout.addWidget(btn)
 
-            pills_layout.addStretch(1)
-            root.addWidget(pills_container)
+            self._root.addWidget(pills_container)
 
-        root.addStretch(3)
+        self._root.addStretch(3)
+
+    def set_responsive_state(self, state: ResponsiveState) -> None:
+        """Adapt slide gutters, vertical spacing, and artwork bounds to window dimensions."""
+        horiz = 56 if state.is_compact else (68 if state.is_medium else 88)
+        top_m = 10 if state.is_short else 20
+        bot_m = 14 if state.is_short else 28
+        self._root.setContentsMargins(horiz, top_m, horiz, bot_m)
+
+        gap_h = 12 if state.is_short else 22
+        self._img_gap.changeSize(
+            0, gap_h, QtWidgets.QSizePolicy.Policy.Minimum, QtWidgets.QSizePolicy.Policy.Fixed
+        )
+        if self._pills_gap is not None:
+            self._pills_gap.changeSize(
+                0,
+                8 if state.is_short else 14,
+                QtWidgets.QSizePolicy.Policy.Minimum,
+                QtWidgets.QSizePolicy.Policy.Fixed,
+            )
+
+        orig_w, orig_h = self._image_size
+        max_w = min(orig_w, max(160, state.width - 2 * horiz - 16))
+        max_h = min(orig_h, 165 if state.is_short else orig_h)
+        self.image_label.set_max_size(max_w, max_h)
+        self._root.invalidate()
 
     def _load_artwork(self) -> None:
-        resolved = resolve_asset(self._image_path)
-        if resolved.is_file():
-            pix = QtGui.QPixmap(str(resolved))
-            if not pix.isNull():
-                w, h = self._image_size
-                self.image_label.setPixmap(
-                    pix.scaled(
-                        w,
-                        h,
-                        QtCore.Qt.AspectRatioMode.KeepAspectRatio,
-                        QtCore.Qt.TransformationMode.SmoothTransformation,
-                    )
-                )
+        self.image_label.set_image_path(self._image_path)
 
 
 def build_gnome_tour_slides(

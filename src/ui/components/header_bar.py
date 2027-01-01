@@ -11,6 +11,7 @@ from src.core.environment import WM_FONT_MODES
 from src.core.paths import resolve_asset
 from src.core.theme_manager import ThemeManager
 from src.ui.components.adw_carousel import CarouselIndicatorDots
+from src.ui.responsive import ResponsiveState
 
 DEFAULT_STEPS: tuple[str, ...] = (
     "1. Welcome",
@@ -48,8 +49,14 @@ class HeaderStepButton(QtWidgets.QAbstractButton):
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_Hover, True)
 
         self._compact = compact
+        self._pad_x: int = 16 if compact else 22
         self._active_pos: float = 1.0 if self.isChecked() else 0.0
         self._hover_pos: float = 0.0
+
+        self.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Fixed,
+            QtWidgets.QSizePolicy.Policy.Fixed,
+        )
 
         self._active_anim = QtCore.QPropertyAnimation(self, b"activePosition", self)
         self._active_anim.setDuration(150)
@@ -99,12 +106,24 @@ class HeaderStepButton(QtWidgets.QAbstractButton):
         self._hover_anim.setEndValue(0.0)
         self._hover_anim.start()
 
+    def set_horizontal_padding(self, pad_x: int) -> None:
+        new_pad = max(8, int(pad_x))
+        if new_pad != self._pad_x:
+            self._pad_x = new_pad
+            self.updateGeometry()
+            self.update()
+
     def sizeHint(self) -> QtCore.QSize:
-        fm = QtGui.QFontMetrics(self.font())
+        # Measure with bold font metrics so active/non-compact text never clips on the edges
+        font = QtGui.QFont(self.font())
+        font.setBold(True)
+        fm = QtGui.QFontMetrics(font)
         text_w = fm.horizontalAdvance(self.text())
-        pad_x = 22 if not self._compact else 16
         height = 34 if not self._compact else 28
-        return QtCore.QSize(text_w + pad_x, height)
+        return QtCore.QSize(text_w + self._pad_x + 4, height)
+
+    def minimumSizeHint(self) -> QtCore.QSize:
+        return self.sizeHint()
 
     def paintEvent(self, _event: QtGui.QPaintEvent | None) -> None:
         painter = QtGui.QPainter(self)
@@ -263,6 +282,7 @@ class HeaderBar(QtWidgets.QFrame):
     stepClicked = QtCore.pyqtSignal(int)
     autostartToggled = QtCore.pyqtSignal(bool)
     creditsRequested = QtCore.pyqtSignal()
+    consoleToggleRequested = QtCore.pyqtSignal()
 
     def __init__(
         self,
@@ -278,12 +298,16 @@ class HeaderBar(QtWidgets.QFrame):
         self._active_step: int = 0
         self._step_count: int = len(steps)
         self._syncing_menu: bool = False
+        self._console_running: bool = False
 
         is_gnome = self.theme_manager.env_info.ui_mode == "gnome"
+        self._is_gnome = is_gnome
+        self._steps_layout: QtWidgets.QHBoxLayout | None = None
 
         layout = QtWidgets.QHBoxLayout(self)
         layout.setContentsMargins(16, 6 if is_gnome else 8, 16, 6 if is_gnome else 8)
         layout.setSpacing(12)
+        self._root_layout = layout
 
         # Left: App emblem icon (+ Title in WM mode; clean emblem-only in GNOME Tour mode)
         logo_path = resolve_asset("icons:maneki_neko.png")
@@ -319,6 +343,7 @@ class HeaderBar(QtWidgets.QFrame):
             steps_layout = QtWidgets.QHBoxLayout(steps_container)
             steps_layout.setContentsMargins(0, 0, 0, 0)
             steps_layout.setSpacing(8)
+            self._steps_layout = steps_layout
 
             for idx, label in enumerate(steps):
                 btn = HeaderStepButton(label, steps_container)
@@ -333,6 +358,14 @@ class HeaderBar(QtWidgets.QFrame):
 
         layout.addStretch(1)
 
+        # Optional live Console status pill (visible while tasks run or console has output)
+        self.console_pill = HeaderStepButton("Console", self, compact=True)
+        self.console_pill.setObjectName("ConsoleStatusPill")
+        self.console_pill.setToolTip("Show or hide the Installation Console (Ctrl+J)")
+        self.console_pill.clicked.connect(self._on_console_pill_clicked)
+        self.console_pill.hide()
+        layout.addWidget(self.console_pill)
+
         # Right: Hamburger Menu Button (☰)
         self.hamburger_btn = HamburgerMenuButton(self)
         self.menu = QtWidgets.QMenu(self.hamburger_btn)
@@ -345,6 +378,19 @@ class HeaderBar(QtWidgets.QFrame):
         # Keep menu checkmarks synced when ThemeManager changes (e.g. via Ctrl+T)
         self.theme_manager.themeChanged.connect(self._sync_from_theme_manager)
         self.theme_manager.fontChanged.connect(self._sync_from_theme_manager)
+
+    def set_responsive_state(self, state: ResponsiveState) -> None:
+        """Adapt header margins and WM step pill density to the current window size."""
+        horiz = 12 if state.is_compact else 16
+        vert = 4 if state.is_short else (6 if self._is_gnome else 8)
+        self._root_layout.setContentsMargins(horiz, vert, horiz, vert)
+        self._root_layout.setSpacing(8 if state.is_compact else 12)
+
+        if self._steps_layout is not None:
+            self._steps_layout.setSpacing(5 if state.is_compact else 8)
+            pill_pad = 14 if state.is_compact else 22
+            for btn in self._step_buttons:
+                btn.set_horizontal_padding(pill_pad)
 
     def _build_hamburger_menu(self) -> None:
         self.menu.clear()
@@ -390,12 +436,38 @@ class HeaderBar(QtWidgets.QFrame):
 
         self.menu.addSeparator()
 
-        # 3. Launch at Startup Toggle Action
+        # 3. Installation Console Toggle Action (Ctrl+J)
+        self.console_action = QtGui.QAction("Installation Console (Ctrl+J)", self.menu)
+        self.console_action.triggered.connect(self.consoleToggleRequested.emit)
+        self.menu.addAction(self.console_action)
+
+        # 4. Launch at Startup Toggle Action
         self.autostart_action = QtGui.QAction("Launch at Startup", self.menu)
         self.autostart_action.setCheckable(True)
         self.autostart_action.setChecked(is_autostart_enabled())
         self.autostart_action.toggled.connect(self._on_autostart_action_toggled)
         self.menu.addAction(self.autostart_action)
+
+    def _on_console_pill_clicked(self) -> None:
+        # Keep check state purely reflective of running status rather than click toggling
+        self.console_pill.setChecked(self._console_running)
+        self.consoleToggleRequested.emit()
+
+    def set_console_status(
+        self,
+        label: str = "",
+        *,
+        running: bool = False,
+        visible: bool = False,
+    ) -> None:
+        """Update the live HeaderBar console status pill."""
+        self._console_running = running
+        if label:
+            self.console_pill.setText(label)
+        self.console_pill.setChecked(running)
+        self.console_pill.setVisible(visible)
+        self.console_pill.updateGeometry()
+        self.console_pill.update()
 
     def _on_step_button_clicked(self, index: int) -> None:
         self.set_active_step(index)
@@ -469,4 +541,5 @@ class HeaderBar(QtWidgets.QFrame):
             btn.update()
         if self.indicator_dots is not None:
             self.indicator_dots.update()
+        self.console_pill.update()
         self.hamburger_btn.update()

@@ -20,7 +20,8 @@ QScrollArea {
     border: none;
 }
 
-QWidget#ScrollContents {
+QWidget#ScrollContents,
+QWidget#ContentClamp {
     background-color: transparent;
 }
 
@@ -28,7 +29,7 @@ QWidget#ScrollContents {
 QFrame#HeaderBar {
     background-color: palette(base);
     border-bottom: 1px solid palette(mid);
-    min-height: 46px;
+    min-height: 42px;
 }
 
 QLabel#HeaderTitle {
@@ -260,5 +261,76 @@ QPlainTextEdit#TerminalLogView {
     border: 1px solid palette(mid);
     border-radius: 8px;
     padding: 8px;
+}
+
+/* Detachable Side Console & Non-Modal ConsoleDialog */
+QDialog#ConsoleDialog {
+    background-color: palette(window);
+    color: palette(window-text);
+}
+
+QFrame#ConsoleSideDock {
+    background-color: palette(base);
+    border-left: 1px solid palette(mid);
+}
+
+QFrame#ConsolePanel {
+    background-color: transparent;
+    border: none;
+}
+
+QSplitter#MainContentSplitter::handle {
+    background-color: transparent;
+}
+
+QProgressBar#ConsoleProgressBar {
+    background-color: palette(window);
+    border: 1px solid palette(mid);
+    border-radius: 6px;
+    min-height: 12px;
+    max-height: 12px;
+    text-align: center;
+    color: palette(text);
+}
+
+QProgressBar#ConsoleProgressBar::chunk {
+    background-color: palette(highlight);
+    border-radius: 5px;
+}
+
+QPushButton#ConsoleToolButton {
+    padding: 4px 10px;
+    border-radius: 7px;
+    font-weight: bold;
+}
+
+QFrame#TaskProgressRow {
+    background-color: palette(window);
+    border: 1px solid palette(mid);
+    border-radius: 8px;
+}
+
+QLabel#SourceMicroBadge {
+    background-color: palette(alternate-base);
+    color: palette(window-text);
+    border: 1px solid palette(mid);
+    border-radius: 5px;
+    padding: 1px 6px;
+    font-size: 8pt;
+    font-weight: bold;
+}
+
+QPushButton#ConsoleLogsToggle {
+    background-color: transparent;
+    color: palette(window-text);
+    border: none;
+    border-radius: 6px;
+    padding: 2px 4px;
+    text-align: left;
+    font-weight: bold;
+}
+
+QPushButton#ConsoleLogsToggle:hover {
+    background-color: palette(alternate-base);
 }
 

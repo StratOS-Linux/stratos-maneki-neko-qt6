@@ -1,10 +1,14 @@
 #!/bin/bash
 # aurPackageInstaller.sh
 # Usage: aurPackageInstaller.sh <pkg1> <pkg2> ...
-# This script installs built AUR packages as root using pacman -U.
+# Runs as a non-root user: uses yay to build AUR packages in a temporary build
+# directory (/tmp when >=3 GiB is free, else ~/.cache) and batch-installs the
+# built packages via Polkit (pkexec) with real-time console output.
 
-if [ "$EUID" -ne 0 ]; then
-    echo "This script must be run as root (use pkexec)." >&2
+set -o pipefail
+
+if [ "$EUID" -eq 0 ]; then
+    echo "[ERROR] aurPackageInstaller.sh must be run as a non-root user (yay invokes pkexec when root is needed)." >&2
     exit 1
 fi
 
@@ -13,38 +17,59 @@ if [ "$#" -eq 0 ]; then
     exit 2
 fi
 
-export YAY_BUILDDIR="/tmp/yay-bin"
+if ! command -v yay &> /dev/null; then
+    echo "[ERROR] 'yay' AUR helper is not installed. Please install yay first." >&2
+    exit 1
+fi
 
-for pkg in "$@"; do
-    PKGDIR="$YAY_BUILDDIR/$pkg"
+if ! command -v pkexec &> /dev/null; then
+    echo "[ERROR] 'pkexec' (polkit) is not installed; cannot elevate privileges for package installation." >&2
+    exit 1
+fi
 
-    if [ -d "$PKGDIR" ]; then
-        progress_char2="#"
-        echo -e "\n==> Installing $pkg..."
-        PKGFILE=$(ls "$PKGDIR"/*.pkg.tar.* "$YAY_BUILDDIR"/*.pkg.tar.* 2>/dev/null | head -n1)
-        if [ -f "$PKGFILE" ]; then
-            pacman -U --noconfirm "$PKGFILE" 2>&1 | while IFS= read -r line; do
-                printf "%s" "$progress_char2"
-                if [[ "$line" == *"error"* || "$line" == *"failed"* ]]; then
-                    echo -e "\n$line" >&2
-                fi
-            done
-            status=${PIPESTATUS[0]}
-            if [ $status -ne 0 ]; then
-                echo -e "\n[ERROR] Failed to install $pkg" >&2
-                exit $status
-            fi
-            echo -e "\n[OK] $pkg installed successfully."
-        else
-            echo -e "\n[ERROR] No built package file found for $pkg!" >&2
-            exit 4
-        fi
-    else
-        echo -e "\n[ERROR] Build directory for $pkg not found!" >&2
-        exit 3
-    fi
-done
+# Prefer RAM-backed /tmp when >= 3 GiB is free; fall back to ~/.cache on low-RAM VMs
+TMP_AVAIL_KB=$(df -Pk /tmp 2>/dev/null | awk 'NR==2 {print $4}')
+MIN_TMP_KB=3145728  # 3 GiB in KiB
 
-echo -e "\nAll requested AUR packages installed."
-exit 0
+if [[ "$TMP_AVAIL_KB" =~ ^[0-9]+$ ]] && [ "$TMP_AVAIL_KB" -ge "$MIN_TMP_KB" ]; then
+    BUILD_DIR="/tmp/maneki-neko-aur"
+    echo "==> Using temporary build directory: $BUILD_DIR ($((TMP_AVAIL_KB / 1024)) MiB free in /tmp)"
+else
+    CACHE_ROOT="${XDG_CACHE_HOME:-$HOME/.cache}"
+    BUILD_DIR="$CACHE_ROOT/maneki-neko-aur"
+    echo "==> Less than 3 GiB free in /tmp; falling back to disk build directory: $BUILD_DIR"
+fi
 
+rm -rf "$BUILD_DIR"
+mkdir -p "$BUILD_DIR"
+
+cleanup() {
+    rm -rf "$BUILD_DIR"
+}
+trap cleanup EXIT
+
+echo "==> Building and batch-installing $# AUR package(s) with yay: $*"
+
+yay -S \
+    --builddir "$BUILD_DIR" \
+    --batchinstall \
+    --cleanafter \
+    --noconfirm \
+    --needed \
+    --sudo pkexec \
+    --sudoflags "" \
+    --sudoloop=false \
+    --answerclean None \
+    --answerdiff None \
+    --answeredit None \
+    --noremovemake \
+    --mflags "--skippgpcheck" \
+    "$@" < /dev/null
+
+status=$?
+if [ "$status" -eq 0 ]; then
+    echo "==> All requested AUR packages built and installed successfully!"
+else
+    echo "[ERROR] yay exited with status $status." >&2
+fi
+exit "$status"
