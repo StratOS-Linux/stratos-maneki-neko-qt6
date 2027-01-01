@@ -588,7 +588,7 @@ flowchart TD
 
 ---
 
-## 11. Single-`pkexec` Privileged Batch Orchestrator Plan *(Pending Review)*
+## 11. Single-`pkexec` Privileged Batch Orchestrator Plan *(Implemented)*
 
 > **Problem:** `pkexec` uses Polkit's `auth_admin` rule by default (which never caches authorization across invocations). Installing a mix of Pacman, system-wide Flatpak, and AUR packages via `yay --sudo pkexec` currently triggers **2–4 separate Polkit password prompts** (`pacmanPackageInstaller.sh`, `yay` repo `makedepends`, `yay` `pacman -U`, `yay` `pacman -D`, and `flatpakPackageInstaller.sh --system`).
 >
@@ -615,9 +615,12 @@ Because `makepkg` strictly forbids running as root, the root orchestrator must d
 
 1. **Authentic Invoking User Lookup:**
    - The orchestrator reads `PKEXEC_UID` (injected by `pkexec` itself, never trusted from CLI args) and resolves `(username, uid, gid, home_dir)` via `pwd.getpwuid()`.
-2. **Scoped Temporary Build Directory:**
-   - Checks free space on `/tmp` (`shutil.disk_usage("/tmp").free >= 3 GiB`): uses `/tmp/maneki-neko-aur-<pid>` if sufficient space is available, otherwise falls back to `<user_home>/.cache/maneki-neko-aur-<pid>`.
-   - Sets ownership of the build dir to `uid:gid` so non-root `yay` / `makepkg` can write freely.
+2. **Scoped Temporary Build Directory & Kernel Lockfile (`flock`):**
+   - Checks free space on `/tmp` (`shutil.disk_usage("/tmp").free >= 3 GiB`):
+     - If sufficient space exists: creates `/tmp/maneki-neko-aur/run-<pid>/`.
+     - Otherwise (e.g., low-RAM VM `tmpfs`): falls back to `<user_home>/.cache/maneki-neko/aur-builds/run-<pid>/`.
+   - Sets ownership of the run directory to `uid:gid` so non-root `yay` / `makepkg` can write freely.
+   - Immediately acquires a non-blocking exclusive kernel lock (`fcntl.flock(LOCK_EX | LOCK_NB)`) on `<run_dir>/run.lock` for the lifetime of the orchestrator process (see Section 11.3 for crash/power-failure cleanup).
 3. **Hardened Ephemeral Unix Domain Socket (`pacman`-Only Allowlist):**
    - Creates a temporary directory (`/run/user/<uid>/...` or `/tmp/maneki-neko-bridge-<pid>`, mode `0700`, owned by `uid:gid`) holding a Unix domain socket `pacman.sock` and a tiny executable client script `pacman_bridge.py` (`0755`).
    - A daemon thread inside the root orchestrator accepts connections on `pacman.sock` and enforces **two strict security checks** on every request:
@@ -642,7 +645,23 @@ Because `makepkg` strictly forbids running as root, the root orchestrator must d
 5. **Guaranteed Teardown & Cancel Handling:**
    - Installs `SIGTERM` / `SIGINT` handlers that forward termination to active child processes and always runs `finally:` cleanup removing `pacman.sock`, `pacman_bridge.py`, and `BUILD_DIR`.
 
-### 11.3 Prompt Count Summary
+### 11.3 Failure Modes, Partial Builds & Orphaned `.cache` Recovery
+
+Because `~/.cache` persists across reboots (unlike RAM-backed `/tmp`), interrupting a multi-package AUR installation can leave gigabytes of half-built `src/` trees or already-compiled `.pkg.tar.zst` archives behind unless every failure mode is explicitly handled:
+
+| Scenario | What Happens to Built / Partial Files in `.cache` | Recovery & Cleanup Strategy |
+| :--- | :--- | :--- |
+| **1. Network drop, timeout, or build error on App 3 (after Apps 1 & 2 already built)** | `yay -S --batchinstall` exits non-zero *before* installing Apps 1 & 2, leaving valid `.pkg.tar.*` archives for Apps 1 & 2 inside `run-<pid>/` alongside App 3's failed `src/` tree. | **Best-Effort Salvage + Full Cleanup:** Because the orchestrator is still inside its single root session (and the run was **not** user-cancelled), it scans `run-<pid>/<pkg>/` for complete, valid `.pkg.tar.*` archives belonging to the requested AUR targets (excluding `.part` / `*-debug-*` unless requested), installs those already-built packages immediately via `pacman -U --noconfirm --needed`, reports clearly in `ConsolePanel` which packages succeeded vs. failed (e.g., *"Installed 2 already-built package(s); 1 failed — retry just the failed package"*), and then deletes `run-<pid>/` completely in `finally:`. **Zero wasted compile time and zero leftover disk usage.** |
+| **2. User clicks `Cancel` in `ConsolePanel`** | `TaskRunner.cancel()` sends `SIGTERM` to the orchestrator while packages may be downloading or compiling. | **Graceful Cancel + Immediate Wipe:** The orchestrator's `SIGTERM` handler sets `cancelled = True`, terminates the child `yay`/`makepkg` build (avoiding `SIGKILL` during any active `pacman` write so `/var/lib/pacman/db.lck` is never corrupted), skips best-effort salvage (respecting the user's intent to abort), and deletes `run-<pid>/` + `pacman.sock` in `finally:`. |
+| **3. User closes `MainWindow` mid-installation** | Closing the window abruptly could orphan child processes or leave partial files. | **Quit Confirmation Guard:** `MainWindow.closeEvent()` checks `self.runner.is_running`. If tasks are active, it prompts the user (*"An installation is currently running. Closing will cancel the remaining tasks and clean up temporary build files. Quit anyway?"*). On confirmation, it runs graceful cancellation + cleanup before exiting. |
+| **4. Power failure, VM crash, or `SIGKILL`** | `finally:` and `SIGTERM` handlers **never execute** — leaving `run-<old_pid>/` (including `src/`, `pkg/`, and `.pkg.tar.*`) stranded on disk inside `~/.cache/maneki-neko/aur-builds/`. | **Automatic `flock`-Based Orphan Garbage Collector:** Because every run holds an exclusive Linux kernel `fcntl.flock` on `run-<pid>/run.lock`, the kernel **automatically releases the lock** on crash, `SIGKILL`, or reboot (immune to PID reuse bugs!). Both **at Maneki Neko startup** (fast non-blocking sweep) and **at the start of every new batch install**, a sweeper scans `~/.cache/maneki-neko/aur-builds/run-*` and `/tmp/maneki-neko-aur/run-*`: any folder whose `run.lock` can be acquired non-blockingly (`LOCK_EX | LOCK_NB`) is guaranteed dead/orphaned and is **automatically deleted** via `shutil.rmtree()`, reclaiming 100% of wasted space. |
+
+#### Summary of Safety Invariants
+- **Never leaks `.cache` storage permanently:** Normal exits, partial failures, user cancels, AND hard power cuts all converge back to zero leftover build directories.
+- **Never throws away completed compiles on a flaky 3rd package:** Partial build failures salvage already-built `.pkg.tar.*` packages within the same single `pkexec` session before wiping the build directory.
+- **Never leaves a stale `pacman` lock (`db.lck`):** Graceful cancellation terminates build phases immediately but waits for any in-flight `pacman` commit to finish cleanly before shutting down.
+
+### 11.4 Prompt Count Summary
 
 | User Selection | Password Prompts |
 | :--- | :---: |
@@ -652,14 +671,15 @@ Because `makepkg` strictly forbids running as root, the root orchestrator must d
 | AUR only (any number of packages, including missing `makedepends` & recursive AUR deps) | **1** |
 | **Pacman + System-wide Flatpak + multiple AUR packages + StratVIM** | **1** |
 
-### 11.4 File-by-File Implementation Plan
+### 11.5 File-by-File Implementation Plan
 
 | File | Action | Details |
 | :--- | :--- | :--- |
-| `src/scripts/installscripts/privileged_batch_installer.py` | **Create** | Pure stdlib Python 3 orchestrator invoked via `pkexec`. Runs `--pacman` (via `pacmanPackageInstaller.sh`), `--flatpak-system` (via `flatpakPackageInstaller.sh`), and `--aur` (via privilege-dropped `yay` + `SO_PEERCRED` `pacman`-only Unix socket bridge). |
-| [`src/core/runner.py`](file:///home/aadi/stratos-maneki-neko-qt6/src/core/runner.py) | **Update** | Update `TaskRunner.build_package_tasks()` to group all privileged targets (`pacman`, `system_wide_flatpak=True` flatpaks, and `aur`) into **one** `TaskCommand(requires_root=True)` calling `privileged_batch_installer.py`, followed by any unprivileged user tasks (`system_wide_flatpak=False` flatpaks and `script` installers). |
+| `src/scripts/installscripts/privileged_batch_installer.py` | **Create** | Pure stdlib Python 3 orchestrator invoked via `pkexec`. Runs `--pacman` (via `pacmanPackageInstaller.sh`), `--flatpak-system` (via `flatpakPackageInstaller.sh`), and `--aur` (via privilege-dropped `yay` + `SO_PEERCRED` `pacman`-only Unix socket bridge). Includes `fcntl.flock` lockfile, stale orphan GC sweeper, partial-build `.pkg.tar.*` salvage on non-cancelled errors, and graceful `SIGTERM`/`SIGINT` cleanup. |
+| [`src/core/runner.py`](file:///home/aadi/stratos-maneki-neko-qt6/src/core/runner.py) | **Update** | Update `TaskRunner.build_package_tasks()` to group all privileged targets (`pacman`, `system_wide_flatpak=True` flatpaks, and `aur`) into **one** `TaskCommand(requires_root=True)` calling `privileged_batch_installer.py`, followed by any unprivileged user tasks (`system_wide_flatpak=False` flatpaks and `script` installers). Expose `cleanup_orphaned_aur_caches()` for non-blocking startup sweep. |
+| [`src/ui/main_window.py`](file:///home/aadi/stratos-maneki-neko-qt6/src/ui/main_window.py) | **Update** | Trigger non-blocking `cleanup_orphaned_aur_caches()` on startup and add a confirmation prompt in `closeEvent()` if `self.runner.is_running` is True so users don't accidentally abandon an active install. |
 | [`src/scripts/installscripts/aurPackageInstaller.sh`](file:///home/aadi/stratos-maneki-neko-qt6/src/scripts/installscripts/aurPackageInstaller.sh) | **Keep** | Keep working as a standalone CLI script for direct manual use. |
-| [`test_env/test_full_app.py`](file:///home/aadi/stratos-maneki-neko-qt6/test_env/test_full_app.py) | **Update** | Update `build_package_tasks()` assertions to verify: (a) mixed Pacman + System Flatpak + AUR produces **1** `pkexec` batch task + user script tasks, (b) user-only Flatpak + script produces **0** root tasks, and (c) add unit tests for the Unix socket bridge's `SO_PEERCRED` & `pacman`-only allowlist validation (rejecting non-`pacman` commands cleanly). |
+| [`test_env/test_full_app.py`](file:///home/aadi/stratos-maneki-neko-qt6/test_env/test_full_app.py) | **Update** | Update `build_package_tasks()` assertions to verify: (a) mixed Pacman + System Flatpak + AUR produces **1** `pkexec` batch task + user script tasks, (b) user-only Flatpak + script produces **0** root tasks, (c) Unix socket bridge `SO_PEERCRED` & `pacman`-only allowlist validation, and (d) `flock` orphan sweeper deletes unlocked dead `run-*` dirs while sparing actively locked ones. |
 
-### 11.5 Complementary Distro-Level Enhancement (Phase 5 `PKGBUILD`)
+### 11.6 Complementary Distro-Level Enhancement (Phase 5 `PKGBUILD`)
 When building the Arch/StratOS `PKGBUILD`, optionally ship `/usr/share/polkit-1/actions/org.stratos.manekineko.policy` with `<allow_active>auth_admin_keep</allow_active>` for `/opt/maneki-neko/src/scripts/installscripts/privileged_batch_installer.py` so even separate operations triggered back-to-back (e.g., *System Update* → *Install Software*) reuse the cached 5-minute Polkit authorization.

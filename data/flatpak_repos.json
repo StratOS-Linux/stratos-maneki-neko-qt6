@@ -1,0 +1,12 @@
+{
+  "remotes": [
+    {
+      "id": "flathub",
+      "name": "Flathub",
+      "description": "Primary community repository for Linux Flatpak applications",
+      "url": "https://dl.flathub.org/repo/flathub.flatpakrepo",
+      "icon": "images:flatpak.png",
+      "enabled_by_default": true
+    }
+  ]
+}

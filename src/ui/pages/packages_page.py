@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
-from PyQt6 import QtCore, QtWidgets
+from PyQt6 import QtCore, QtGui, QtWidgets
 
+from src.core.flatpak_repos import (
+    FlatpakRemoteSpec,
+    build_add_remotes_task,
+    get_missing_remotes,
+    is_flatpak_available,
+    load_flatpak_remotes,
+)
 from src.core.paths import (
     load_json_data,
     load_user_settings,
+    resolve_asset,
     save_user_settings,
     update_user_setting,
 )
@@ -15,7 +23,7 @@ from src.ui.components.adw_card import AdwActionRow, AdwPreferencesGroup
 from src.ui.components.flow_layout import FlowLayout
 from src.ui.components.header_bar import HeaderStepButton
 from src.ui.components.toggle_switch import ToggleSwitch
-from src.ui.responsive import ContentClamp, ResponsiveState
+from src.ui.responsive import ContentClamp, ElidingLabel, ResponsiveState
 
 
 class PackagesPage(QtWidgets.QWidget):
@@ -49,6 +57,8 @@ class PackagesPage(QtWidgets.QWidget):
         self._groups_by_cat: dict[str, AdwPreferencesGroup] = {}
         self._cat_buttons: dict[str, HeaderStepButton] = {}
         self._active_category: str = "all"
+        self._flatpak_remotes: list[FlatpakRemoteSpec] = load_flatpak_remotes()
+        self._missing_flatpak_remotes: list[FlatpakRemoteSpec] = []
 
         horiz_pad = 78 if self._carousel_mode else 32
         max_content_w = ResponsiveState.content_max_width(self._carousel_mode)
@@ -154,6 +164,49 @@ class PackagesPage(QtWidgets.QWidget):
 
         self.filter_layout.addWidget(self.cat_container)
 
+        # Row 4 (Contextual): Flatpak Repository Setup Bar (only shown if a repo in flatpak_repos.json is missing)
+        self.flatpak_repo_bar = QtWidgets.QFrame(self.filter_frame)
+        self.flatpak_repo_bar.setObjectName("AdwActionRow")
+        repo_bar_layout = QtWidgets.QHBoxLayout(self.flatpak_repo_bar)
+        repo_bar_layout.setContentsMargins(10, 6, 10, 6)
+        repo_bar_layout.setSpacing(10)
+
+        fp_icon_path = resolve_asset("images:flatpak.png")
+        if fp_icon_path.is_file():
+            fp_pix = QtGui.QPixmap(str(fp_icon_path))
+            if not fp_pix.isNull():
+                fp_icon_lbl = QtWidgets.QLabel(self.flatpak_repo_bar)
+                fp_icon_lbl.setFixedSize(18, 18)
+                fp_icon_lbl.setPixmap(
+                    fp_pix.scaled(
+                        18,
+                        18,
+                        QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+                        QtCore.Qt.TransformationMode.SmoothTransformation,
+                    )
+                )
+                repo_bar_layout.addWidget(fp_icon_lbl)
+
+        self.flatpak_repo_label = ElidingLabel("", self.flatpak_repo_bar)
+        self.flatpak_repo_label.setObjectName("RowSubtitle")
+        repo_bar_layout.addWidget(self.flatpak_repo_label, stretch=1)
+
+        self.add_flatpak_repo_btn = QtWidgets.QPushButton(
+            "Add Flathub", self.flatpak_repo_bar
+        )
+        self.add_flatpak_repo_btn.setObjectName("ConsoleToolButton")
+        self.add_flatpak_repo_btn.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self.add_flatpak_repo_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.add_flatpak_repo_btn.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Fixed,
+            QtWidgets.QSizePolicy.Policy.Fixed,
+        )
+        self.add_flatpak_repo_btn.clicked.connect(self.add_missing_flatpak_repos)
+        repo_bar_layout.addWidget(self.add_flatpak_repo_btn)
+
+        self.flatpak_repo_bar.hide()
+        self.filter_layout.addWidget(self.flatpak_repo_bar)
+
         self.filter_clamp = ContentClamp(
             child=self.filter_frame, max_width=max_content_w, parent=self
         )
@@ -202,6 +255,8 @@ class PackagesPage(QtWidgets.QWidget):
             outer.addWidget(cta_bar)
             self._sync_inline_install_btn()
 
+        self.refresh_flatpak_repo_status()
+
     def set_responsive_state(self, state: ResponsiveState) -> None:
         """Adapt gutters, filter spacing, labels, and row reflow to the active window size."""
         horiz_pad = state.gutter(self._carousel_mode)
@@ -238,6 +293,56 @@ class PackagesPage(QtWidgets.QWidget):
     def _on_flatpak_scope_toggled(self, checked: bool) -> None:
         self._install_flatpaks_system_wide = checked
         update_user_setting("install_flatpaks_system_wide", checked)
+        self.refresh_flatpak_repo_status()
+
+    def refresh_flatpak_repo_status(
+        self, configured_override: set[str] | None = None
+    ) -> list[FlatpakRemoteSpec]:
+        """Show the contextual Add Flatpak Repo bar when enabled remotes from flatpak_repos.json are missing."""
+        if configured_override is None and not is_flatpak_available() and not self.runner.dry_run:
+            self._missing_flatpak_remotes = []
+            self.flatpak_repo_bar.hide()
+            return []
+
+        missing = get_missing_remotes(
+            self._flatpak_remotes,
+            system_wide=self._install_flatpaks_system_wide,
+            configured_override=configured_override,
+        )
+        self._missing_flatpak_remotes = missing
+
+        if not missing:
+            self.flatpak_repo_bar.hide()
+            return []
+
+        scope_flag = "--system" if self._install_flatpaks_system_wide else "--user"
+        names = ", ".join(r.name for r in missing)
+        urls = "\n".join(f"{r.name} ({r.id}): {r.url}" for r in missing)
+
+        self.flatpak_repo_label.setText(
+            f"Flatpak repository not configured ({scope_flag}): {names}"
+        )
+        if len(missing) == 1:
+            self.add_flatpak_repo_btn.setText(f"Add {missing[0].name}")
+        else:
+            self.add_flatpak_repo_btn.setText(f"Add Flatpak Repos ({len(missing)})")
+        self.add_flatpak_repo_btn.setToolTip(
+            f"Add missing Flatpak remote(s) for {scope_flag}:\n{urls}"
+        )
+        self.flatpak_repo_bar.show()
+        return missing
+
+    def add_missing_flatpak_repos(self) -> int:
+        """Enqueue and run the TaskCommand to register missing Flatpak remotes for the active scope."""
+        task = build_add_remotes_task(
+            self._missing_flatpak_remotes,
+            system_wide=self._install_flatpaks_system_wide,
+        )
+        if task is None:
+            return 0
+        self.runner.enqueue(task)
+        self.runner.start()
+        return 1
 
     def _create_category_pill(
         self, cat_id: str, label: str, parent: QtWidgets.QWidget

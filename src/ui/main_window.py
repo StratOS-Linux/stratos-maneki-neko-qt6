@@ -7,7 +7,7 @@ from typing import Literal
 from PyQt6 import QtCore, QtGui, QtWidgets
 
 from src.core.paths import resolve_asset
-from src.core.runner import TaskRunner
+from src.core.runner import TaskRunner, cleanup_orphaned_aur_caches
 from src.core.theme_manager import ThemeManager
 from src.core.window_geometry import (
     GNOME_MIN_LAUNCH_SIZE,
@@ -155,6 +155,11 @@ class MainWindow(QtWidgets.QMainWindow):
             on_install_requested=self._trigger_package_install,
         )
         self.packages_page.selectionCountChanged.connect(self._update_footer_buttons)
+        self.packages_page.flatpak_scope_switch.toggled.connect(
+            lambda checked: self.setup_page.refresh_flatpak_repo_status(
+                system_wide=checked
+            )
+        )
 
         if self._is_gnome_carousel:
             self.carousel = AdwCarouselWidget(parent=self.content_splitter)
@@ -272,6 +277,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self._update_footer_buttons()
         self._dispatch_responsive_states(force=True)
+        # Sweep any orphaned AUR build directories left behind by a prior crash or power cut
+        QtCore.QTimer.singleShot(250, cleanup_orphaned_aur_caches)
 
     def _update_window_title(self) -> None:
         env = self.theme_manager.env_info
@@ -328,6 +335,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _on_runner_queue_completed(self, _all_succeeded: bool) -> None:
         self.setup_page.refresh_default_apps()
+        self.packages_page.refresh_flatpak_repo_status()
+        self.setup_page.refresh_flatpak_repo_status(
+            system_wide=self.packages_page.install_flatpaks_system_wide
+        )
 
     def _on_primary_action(self) -> None:
         idx = self.current_step_index()
@@ -592,6 +603,21 @@ class MainWindow(QtWidgets.QMainWindow):
         self._dispatch_responsive_states(force=False)
 
     def closeEvent(self, event: QtGui.QCloseEvent | None) -> None:
+        if self.runner.is_running and event is not None:
+            reply = QtWidgets.QMessageBox.question(
+                self,
+                "Installation in Progress",
+                "An installation is currently running. Closing now will cancel "
+                "remaining tasks and clean up temporary build files.\n\nQuit anyway?",
+                QtWidgets.QMessageBox.StandardButton.Yes
+                | QtWidgets.QMessageBox.StandardButton.No,
+                QtWidgets.QMessageBox.StandardButton.No,
+            )
+            if reply != QtWidgets.QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+            self.runner.cancel()
+
         self.console_dialog.allow_close_for_shutdown()
         app = QtWidgets.QApplication.instance()
         if app is not None and hasattr(self, "nav_filter"):

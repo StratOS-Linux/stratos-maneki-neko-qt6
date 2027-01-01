@@ -9,15 +9,65 @@ a `--dry-run` simulation mode for safe testing.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import fcntl
 import os
+from pathlib import Path
 import re
 import shutil
+import sys
 from typing import Sequence
 
 from PyQt6 import QtCore
 
 from src.core.environment import EnvironmentInfo, detect_preferred_terminal
 from src.core.paths import INSTALL_SCRIPTS_DIR
+
+
+def cleanup_orphaned_aur_caches(user_home: Path | None = None) -> int:
+    """Sweep dead `run-*` AUR build folders whose `run.lock` is no longer held.
+
+    Safe to call at app startup as a non-root user: any directory actively locked
+    by a running installer (`fcntl.flock(LOCK_EX | LOCK_NB)`) is spared.
+    """
+    home = user_home or Path.home()
+    base_dirs = (
+        Path("/tmp/maneki-neko-aur"),
+        home / ".cache" / "maneki-neko" / "aur-builds",
+    )
+    removed = 0
+    for base in base_dirs:
+        if not base.is_dir():
+            continue
+        try:
+            entries = list(base.iterdir())
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_dir() or not entry.name.startswith("run-"):
+                continue
+            lock_path = entry / "run.lock"
+            fd: int | None = None
+            try:
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            except OSError:
+                continue
+            finally:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+            try:
+                shutil.rmtree(entry, ignore_errors=False)
+                removed += 1
+            except OSError:
+                shutil.rmtree(entry, ignore_errors=True)
+                if not entry.exists():
+                    removed += 1
+    return removed
 
 ANSI_ESCAPE_RE = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 
@@ -110,7 +160,7 @@ class TaskRunner(QtCore.QObject):
         if self._process is not None and self._process.state() != QtCore.QProcess.ProcessState.NotRunning:
             self.outputReceived.emit("\n[TaskRunner] Cancelling active process...\n")
             self._process.terminate()
-            QtCore.QTimer.singleShot(1500, self._force_kill_if_needed)
+            QtCore.QTimer.singleShot(5000, self._force_kill_if_needed)
 
     def _force_kill_if_needed(self) -> None:
         if self._process is not None and self._process.state() != QtCore.QProcess.ProcessState.NotRunning:
@@ -235,18 +285,17 @@ class TaskRunner(QtCore.QObject):
         selections: Sequence[tuple[str, str, str]],
         system_wide_flatpak: bool = True,
     ) -> list[TaskCommand]:
-        """Build coalesced, privilege-accurate TaskCommands from `(pkg_name, source_type, target)` tuples.
+        """Build coalesced, single-pkexec TaskCommands from `(pkg_name, source_type, target)` tuples.
 
-        Execution privilege model:
-        - `pacmanPackageInstaller.sh`: Admin (`requires_root=True` via `pkexec`), coalesced batch.
-        - `flatpakPackageInstaller.sh`: Detects `$EUID == 0` for `--system` vs non-root for `--user`
-          (accepts `<app_id1> <app_id2> ...` directly with NO `--system`/`--user` CLI flag).
-          Runs with `requires_root=True` (`pkexec`) when `system_wide_flatpak=True`, or as user when `False`.
-        - `aurPackageInstaller.sh`: User-level (`requires_root=False`) — runs `yay -S` with
-          `--builddir` (`/tmp` when >=3 GiB free, else `~/.cache`), `--batchinstall`, and
-          `--sudo pkexec --sudoflags "" --sudoloop=false` so builds run as non-root and
-          built `.pkg.tar.*` archives batch-install via Polkit.
-        - `script` installers (e.g. `stratvim_installer`, `stratmacs_installer`): User-level (`requires_root=False`).
+        Execution privilege model (at most 1 Polkit prompt per batch):
+        - All privileged work (`pacman`, `system_wide_flatpak=True` Flatpaks, and `aur`) is
+          grouped into ONE `pkexec python3 privileged_batch_installer.py` invocation so the
+          user authenticates only once. Inside that root session, AUR packages build as the
+          invoking non-root user (`yay --builddir ... --batchinstall`) while routing internal
+          `pacman` calls back through an ephemeral `SO_PEERCRED` `pacman`-only Unix socket.
+        - Purely unprivileged work (`system_wide_flatpak=False` Flatpaks and custom user
+          `script` installers like StratVIM / StratMacs) runs directly as the current user
+          with 0 password prompts.
         """
         pacman_pkgs: list[str] = []
         flatpak_pkgs: list[tuple[str, str]] = []
@@ -265,49 +314,56 @@ class TaskRunner(QtCore.QObject):
 
         tasks: list[TaskCommand] = []
 
-        # 1. Coalesced Pacman batch (Admin via pkexec)
-        if pacman_pkgs:
-            pacman_script = str(INSTALL_SCRIPTS_DIR / "pacmanPackageInstaller.sh")
+        system_flatpaks = flatpak_pkgs if system_wide_flatpak else []
+        user_flatpaks = [] if system_wide_flatpak else flatpak_pkgs
+
+        # 1. Single consolidated pkexec batch for Pacman + System Flatpak + AUR (1 password prompt)
+        if pacman_pkgs or system_flatpaks or aur_pkgs:
+            orchestrator = str(INSTALL_SCRIPTS_DIR / "privileged_batch_installer.py")
+            python_bin = (
+                "/usr/bin/python3"
+                if Path("/usr/bin/python3").is_file()
+                else (shutil.which("python3") or sys.executable)
+            )
+            batch_args: list[str] = [orchestrator]
+            summary_parts: list[str] = []
+
+            if pacman_pkgs:
+                batch_args.extend(["--pacman", *pacman_pkgs])
+                summary_parts.append(f"{len(pacman_pkgs)} Pacman")
+            if system_flatpaks:
+                fp_ids = [app_id for _name, app_id in system_flatpaks]
+                batch_args.extend(["--flatpak-system", *fp_ids])
+                summary_parts.append(f"{len(fp_ids)} Flatpak (System)")
+            if aur_pkgs:
+                aur_targets = [target for _name, target in aur_pkgs]
+                batch_args.extend(["--aur", *aur_targets])
+                summary_parts.append(f"{len(aur_targets)} AUR")
+
             tasks.append(
                 TaskCommand(
-                    title=f"Install Pacman packages ({', '.join(pacman_pkgs)})",
-                    program="bash",
-                    args=[pacman_script, *pacman_pkgs],
+                    title=f"Install system packages ({', '.join(summary_parts)})",
+                    program=python_bin,
+                    args=batch_args,
                     requires_root=True,
                 )
             )
 
-        # 2. Coalesced Flatpak batch (Admin via pkexec for --system, User for --user)
-        if flatpak_pkgs:
+        # 2. Per-user Flatpak batch (unprivileged, 0 prompts)
+        if user_flatpaks:
             flatpak_script = str(INSTALL_SCRIPTS_DIR / "flatpakPackageInstaller.sh")
-            fp_names = ", ".join(name for name, _app_id in flatpak_pkgs)
-            fp_ids = [app_id for _name, app_id in flatpak_pkgs]
-            scope_label = "System-Wide" if system_wide_flatpak else "Per-User"
+            fp_names = ", ".join(name for name, _app_id in user_flatpaks)
+            fp_ids = [app_id for _name, app_id in user_flatpaks]
             tasks.append(
                 TaskCommand(
-                    title=f"Install Flatpak packages ({scope_label}: {fp_names})",
+                    title=f"Install Flatpak packages (Per-User: {fp_names})",
                     program="bash",
                     args=[flatpak_script, *fp_ids],
-                    requires_root=system_wide_flatpak,
-                )
-            )
-
-        # 3. Coalesced AUR batch via yay (--builddir /tmp or ~/.cache, --batchinstall, --sudo pkexec)
-        if aur_pkgs:
-            aur_names = ", ".join(name for name, _target in aur_pkgs)
-            aur_targets = [target for _name, target in aur_pkgs]
-            aur_installer = str(INSTALL_SCRIPTS_DIR / "aurPackageInstaller.sh")
-
-            tasks.append(
-                TaskCommand(
-                    title=f"Build & Install AUR packages ({aur_names})",
-                    program="bash",
-                    args=[aur_installer, *aur_targets],
                     requires_root=False,
                 )
             )
 
-        # 4. Custom user-level script packages (e.g. StratVIM, StratMacs)
+        # 3. Custom user-level script packages (e.g. StratVIM, StratMacs — unprivileged, 0 prompts)
         for pkg_name, script_cmd in script_pkgs:
             tasks.append(
                 TaskCommand(

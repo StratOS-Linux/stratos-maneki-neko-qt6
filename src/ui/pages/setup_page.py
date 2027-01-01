@@ -7,6 +7,14 @@ from pathlib import Path
 from PyQt6 import QtWidgets
 
 from src.core.defaults_manager import DEFAULT_APP_CATEGORIES, DefaultsManager
+from src.core.flatpak_repos import (
+    FlatpakRemoteSpec,
+    build_add_remotes_task,
+    get_missing_remotes,
+    is_flatpak_available,
+    load_flatpak_remotes,
+)
+from src.core.paths import load_user_settings
 from src.core.runner import TaskCommand, TaskRunner
 from src.core.theme_manager import ThemeManager
 from src.ui.components.adw_card import AdwActionRow, AdwPreferencesGroup, DefaultAppRow
@@ -32,6 +40,11 @@ class SetupPage(QtWidgets.QWidget):
         self.default_app_rows: dict[str, DefaultAppRow] = {}
         self._action_rows: list[AdwActionRow] = []
         self._is_gnome = self.theme_manager.env_info.ui_mode == "gnome"
+        self._flatpak_remotes: list[FlatpakRemoteSpec] = load_flatpak_remotes()
+        self._missing_flatpak_remotes: list[FlatpakRemoteSpec] = []
+        self._flatpak_system_wide: bool = bool(
+            load_user_settings().get("install_flatpaks_system_wide", True)
+        )
 
         outer = QtWidgets.QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -77,6 +90,18 @@ class SetupPage(QtWidgets.QWidget):
         update_row.activated.connect(self._run_system_update)
         maint_group.add_row(update_row)
         self._action_rows.append(update_row)
+
+        self.flatpak_repos_row = AdwActionRow(
+            title="Flatpak Repositories",
+            subtitle="Configure Flathub and curated Flatpak repositories",
+            icon_path="images:flatpak.png",
+            action_text="Add Flathub",
+            parent=maint_group,
+        )
+        self.flatpak_repos_row.activated.connect(self._run_add_flatpak_repos)
+        maint_group.add_row(self.flatpak_repos_row)
+        self._action_rows.append(self.flatpak_repos_row)
+        self.refresh_flatpak_repo_status()
 
         layout.addWidget(maint_group)
 
@@ -229,6 +254,68 @@ class SetupPage(QtWidgets.QWidget):
         self.defaults_manager.scan_applications(force=True)
         for row in self.default_app_rows.values():
             row.refresh_candidates()
+
+    def refresh_flatpak_repo_status(
+        self,
+        system_wide: bool | None = None,
+        configured_override: set[str] | None = None,
+    ) -> list[FlatpakRemoteSpec]:
+        """Update the Flatpak Repositories row based on `data/flatpak_repos.json` and active scope."""
+        if system_wide is not None:
+            self._flatpak_system_wide = system_wide
+
+        scope_flag = "--system" if self._flatpak_system_wide else "--user"
+        btn = self.flatpak_repos_row.action_button
+
+        if configured_override is None and not is_flatpak_available() and not self.runner.dry_run:
+            self._missing_flatpak_remotes = []
+            self.flatpak_repos_row.set_subtitle(
+                "Flatpak is not installed on this system"
+            )
+            if btn is not None:
+                btn.setText("Unavailable")
+                btn.setEnabled(False)
+            return []
+
+        missing = get_missing_remotes(
+            self._flatpak_remotes,
+            system_wide=self._flatpak_system_wide,
+            configured_override=configured_override,
+        )
+        self._missing_flatpak_remotes = missing
+
+        if not missing:
+            configured_names = ", ".join(
+                r.name for r in self._flatpak_remotes if r.enabled_by_default
+            ) or "Flathub"
+            self.flatpak_repos_row.set_subtitle(
+                f"Configured ({scope_flag}): {configured_names}"
+            )
+            if btn is not None:
+                btn.setText("Configured")
+                btn.setEnabled(False)
+            return []
+
+        missing_names = ", ".join(r.name for r in missing)
+        self.flatpak_repos_row.set_subtitle(
+            f"Missing ({scope_flag}): {missing_names}"
+        )
+        if btn is not None:
+            btn.setText(
+                f"Add {missing[0].name}"
+                if len(missing) == 1
+                else f"Add Repos ({len(missing)})"
+            )
+            btn.setEnabled(True)
+        return missing
+
+    def _run_add_flatpak_repos(self) -> None:
+        task = build_add_remotes_task(
+            self._missing_flatpak_remotes,
+            system_wide=self._flatpak_system_wide,
+        )
+        if task is not None:
+            self._enqueue_and_start(task)
 
     def _resolve_wm_config_info(self) -> tuple[str, str]:
         edition = self.theme_manager.env_info.edition.lower()
