@@ -10,7 +10,8 @@ from __future__ import annotations
 
 from PyQt6 import QtCore, QtGui, QtWidgets
 
-from src.core.runner import TaskRunner
+from src.core.runner import TaskItemSpec, TaskRunner
+from src.ui.components.progress_widgets import AnimatedProgressBar, TaskProgressList
 from src.ui.responsive import ElidingLabel, ResponsiveState
 
 
@@ -209,32 +210,50 @@ class ConsolePanel(QtWidgets.QFrame):
 
         layout.addLayout(top_bar)
 
-        # Row 2: Live Task Status + Styled Progress Bar
+        # Row 2: Live Task Status + Animated Loop Progress Bar + Per-App Counter
+        status_block = QtWidgets.QVBoxLayout()
+        status_block.setContentsMargins(0, 0, 0, 0)
+        status_block.setSpacing(6)
+
         status_row = QtWidgets.QHBoxLayout()
         status_row.setContentsMargins(0, 0, 0, 0)
-        status_row.setSpacing(10)
+        status_row.setSpacing(8)
         self._header_row = status_row
 
         self.status_label = ElidingLabel("Ready", self)
         self.status_label.setObjectName("RowTitle")
         status_row.addWidget(self.status_label, stretch=1)
 
-        self.progress_bar = QtWidgets.QProgressBar(self)
-        self.progress_bar.setObjectName("ConsoleProgressBar")
-        self.progress_bar.setTextVisible(False)
-        self.progress_bar.setMinimumWidth(90)
-        self.progress_bar.setMaximumWidth(150)
-        self.progress_bar.setSizePolicy(
-            QtWidgets.QSizePolicy.Policy.Preferred,
+        self.progress_count_label = QtWidgets.QLabel("", self)
+        self.progress_count_label.setObjectName("RowSubtitle")
+        self.progress_count_label.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Fixed,
             QtWidgets.QSizePolicy.Policy.Fixed,
         )
-        self.progress_bar.setRange(0, 100)
-        self.progress_bar.setValue(0)
-        status_row.addWidget(self.progress_bar)
+        self.progress_count_label.hide()
+        status_row.addWidget(self.progress_count_label)
+        status_block.addLayout(status_row)
 
-        layout.addLayout(status_row)
+        self.progress_bar = AnimatedProgressBar(self)
+        status_block.addWidget(self.progress_bar)
+        layout.addLayout(status_block)
 
-        # Row 3: Monospace Log Output View
+        # Row 3: Per-App / Per-Task Live Progress Checklist (hidden until tasks are queued)
+        self.task_list = TaskProgressList(self)
+        layout.addWidget(self.task_list)
+
+        # Row 4: Collapsible Output Logs Header + Monospace Log View
+        self.logs_toggle_btn = QtWidgets.QPushButton("▾ Output Logs", self)
+        self.logs_toggle_btn.setObjectName("ConsoleLogsToggle")
+        self.logs_toggle_btn.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self.logs_toggle_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.logs_toggle_btn.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding,
+            QtWidgets.QSizePolicy.Policy.Fixed,
+        )
+        self.logs_toggle_btn.clicked.connect(self._toggle_logs_visibility)
+        layout.addWidget(self.logs_toggle_btn)
+
         self.log_view = QtWidgets.QPlainTextEdit(self)
         self.log_view.setObjectName("TerminalLogView")
         self.log_view.setReadOnly(True)
@@ -242,7 +261,7 @@ class ConsolePanel(QtWidgets.QFrame):
         self.log_view.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
         layout.addWidget(self.log_view, stretch=1)
 
-        # Row 4: Action Footer (Clear + Cancel)
+        # Row 5: Action Footer (Clear + Cancel + SizeGrip)
         footer_row = QtWidgets.QHBoxLayout()
         footer_row.setContentsMargins(0, 0, 0, 0)
         footer_row.setSpacing(8)
@@ -260,11 +279,8 @@ class ConsolePanel(QtWidgets.QFrame):
         self.clear_btn.clicked.connect(self.clear_logs)
         footer_row.addWidget(self.clear_btn)
 
-        # Hidden backward-compatibility toggle button (kept for older callers/tests)
-        self.toggle_logs_btn = QtWidgets.QPushButton("Hide Logs", self)
-        self.toggle_logs_btn.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
-        self.toggle_logs_btn.clicked.connect(self._toggle_logs_visibility)
-        self.toggle_logs_btn.hide()
+        # Backward-compatible alias referencing the collapsible logs toggle button
+        self.toggle_logs_btn = self.logs_toggle_btn
 
         footer_row.addStretch(1)
 
@@ -294,8 +310,10 @@ class ConsolePanel(QtWidgets.QFrame):
 
         # Connect TaskRunner signals
         self.runner.queueStarted.connect(self._on_queue_started)
+        self.runner.itemsQueued.connect(self._on_items_queued)
         self.runner.taskStarted.connect(self._on_task_started)
         self.runner.outputReceived.connect(self._on_output_received)
+        self.runner.appProgressUpdated.connect(self._on_app_progress_updated)
         self.runner.taskFinished.connect(self._on_task_finished)
         self.runner.queueCompleted.connect(self._on_queue_completed)
 
@@ -360,8 +378,7 @@ class ConsolePanel(QtWidgets.QFrame):
         pad_x = 10 if state.is_compact else 14
         pad_y = 8 if state.is_short else 12
         self._root_layout.setContentsMargins(pad_x, pad_y, pad_x, pad_y)
-        self._header_row.setSpacing(6 if state.is_compact else 10)
-        self.progress_bar.setMaximumWidth(115 if state.is_compact else 150)
+        self._header_row.setSpacing(6 if state.is_compact else 8)
         self._compact_labels = state.is_compact
         self._sync_toggle_logs_label()
 
@@ -373,7 +390,9 @@ class ConsolePanel(QtWidgets.QFrame):
                 self,
                 self.title_label,
                 self.status_label,
+                self.progress_count_label,
                 self.progress_bar,
+                self.logs_toggle_btn,
                 self.log_view,
                 self.detach_btn,
                 self.clear_btn,
@@ -383,6 +402,7 @@ class ConsolePanel(QtWidgets.QFrame):
                 style.unpolish(widget)
                 style.polish(widget)
                 widget.update()
+        self.task_list.repolish_theme()
 
     def _on_detach_or_dock_clicked(self) -> None:
         if self._is_detached:
@@ -396,12 +416,9 @@ class ConsolePanel(QtWidgets.QFrame):
             self.hide()
 
     def _sync_toggle_logs_label(self) -> None:
-        if self._compact_labels:
-            self.toggle_logs_btn.setText("Hide" if self._logs_expanded else "Logs")
-        else:
-            self.toggle_logs_btn.setText(
-                "Hide Logs" if self._logs_expanded else "Show Logs"
-            )
+        self.logs_toggle_btn.setText(
+            "▾ Output Logs" if self._logs_expanded else "▸ Output Logs"
+        )
 
     def _toggle_logs_visibility(self) -> None:
         self._logs_expanded = not self._logs_expanded
@@ -413,24 +430,74 @@ class ConsolePanel(QtWidgets.QFrame):
         if not self._is_running:
             self._has_output = False
             self.status_label.setText("Ready")
-            self.progress_bar.setRange(0, 100)
-            self.progress_bar.setValue(0)
+            self.progress_count_label.hide()
+            self.progress_bar.reset()
+            self.task_list.clear_items()
             self.statusSummaryChanged.emit("", False)
+
+    def _sync_overall_progress(self, active_detail: str = "") -> None:
+        """Sync AnimatedProgressBar, counter label, and HeaderBar pill from per-app counts."""
+        done, failed, _running, total = self.task_list.counts()
+        finished = done + failed
+        if total <= 0:
+            return
+
+        self.progress_count_label.setText(f"{finished} / {total}")
+        self.progress_count_label.show()
+
+        if self._is_running:
+            if finished == 0:
+                # Smooth looping indeterminate sweep until the first item finishes
+                self.progress_bar.setRange(0, total * 100)
+                self.progress_bar.setValue(0)
+                self.progress_bar.set_indeterminate(True)
+                self.progress_bar.set_active(True)
+            else:
+                # Determinate progress + subtle active shimmer pulse while remaining apps build
+                self.progress_bar.setRange(0, total * 100)
+                self.progress_bar.setValue(finished * 100)
+                self.progress_bar.set_indeterminate(False)
+                self.progress_bar.set_active(True)
+
+            if active_detail:
+                self.status_label.setText(active_detail)
+            self.statusSummaryChanged.emit(f"Installing ({finished}/{total})", True)
 
     def _on_queue_started(self, total: int) -> None:
         self._is_running = True
         self._has_output = True
         self.show()
         self.cancel_btn.setEnabled(True)
-        self.progress_bar.setRange(0, max(1, total))
+        self.progress_bar.set_error(False)
+        self.progress_bar.setRange(0, max(1, total) * 100)
         self.progress_bar.setValue(0)
-        self.status_label.setText(f"Running {total} task(s)...")
-        self.statusSummaryChanged.emit(f"Console (0/{total})", True)
+        self.progress_bar.set_indeterminate(True)
+        self.progress_bar.set_active(True)
+        self.status_label.setText(f"Starting {total} task(s)...")
+        self.statusSummaryChanged.emit(f"Installing (0/{total})", True)
+
+    def _on_items_queued(self, items: list[TaskItemSpec]) -> None:
+        self.task_list.set_items(items)
+        self._sync_overall_progress()
 
     def _on_task_started(self, idx: int, total: int, title: str) -> None:
-        self.status_label.setText(f"[{idx}/{total}] {title}")
-        self.progress_bar.setValue(idx - 1)
-        self.statusSummaryChanged.emit(f"Console ({idx}/{total})", True)
+        if not self.task_list.rows():
+            self.status_label.setText(f"[{idx}/{total}] {title}")
+            self.statusSummaryChanged.emit(f"Console ({idx}/{total})", True)
+        else:
+            self.status_label.setText(title)
+
+    def _on_app_progress_updated(self, event: dict) -> None:
+        row = self.task_list.update_item(event)
+        active_detail = ""
+        if row is not None and row.state == "running":
+            detail = str(event.get("detail") or "").strip()
+            active_detail = (
+                f"{row.spec.display_name}: {detail}"
+                if detail
+                else f"Processing {row.spec.display_name}..."
+            )
+        self._sync_overall_progress(active_detail=active_detail)
 
     def _on_output_received(self, text: str) -> None:
         self._has_output = True
@@ -441,19 +508,41 @@ class ConsolePanel(QtWidgets.QFrame):
         self.log_view.ensureCursorVisible()
 
     def _on_task_finished(self, idx: int, _exit_code: int) -> None:
-        self.progress_bar.setValue(idx)
+        if not self.task_list.rows():
+            self.progress_bar.set_indeterminate(False)
+            self.progress_bar.setValue(idx * 100)
 
     def _on_queue_completed(self, all_succeeded: bool, failed_count: int) -> None:
         self._is_running = False
         self.cancel_btn.setEnabled(False)
+        done, failed, _running, total = self.task_list.counts()
+
+        self.progress_bar.set_indeterminate(False)
+        if total > 0:
+            self.progress_bar.setRange(0, total * 100)
+            self.progress_bar.setValue((done + failed) * 100)
+            self.progress_count_label.setText(f"{done} / {total}")
+            self.progress_count_label.show()
+        else:
+            self.progress_bar.setValue(self.progress_bar.maximum())
+
+        self.progress_bar.set_error(not all_succeeded)
+        self.progress_bar.set_active(False)
+
         if all_succeeded:
             self.status_label.setText("All tasks completed successfully.")
             self.statusSummaryChanged.emit("Console (Done)", False)
         else:
-            self.status_label.setText(
-                f"Completed with {failed_count} failed/cancelled task(s)."
-            )
-            self.statusSummaryChanged.emit("Console (Errors)", False)
+            if total > 1 and done > 0:
+                self.status_label.setText(
+                    f"Completed: {done}/{total} succeeded ({failed} failed)."
+                )
+                self.statusSummaryChanged.emit(f"Console ({done}/{total} OK)", False)
+            else:
+                self.status_label.setText(
+                    f"Completed with {failed_count} failed/cancelled task(s)."
+                )
+                self.statusSummaryChanged.emit("Console (Errors)", False)
 
 
 # Backward-compatible alias for existing imports and tests

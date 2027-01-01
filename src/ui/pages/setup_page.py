@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import shutil
 
 from PyQt6 import QtWidgets
 
@@ -372,11 +373,22 @@ class SetupPage(QtWidgets.QWidget):
         )
 
     def _run_open_gnome_tweaks(self) -> None:
+        tweaks_path = shutil.which("gnome-tweaks") or "/usr/bin/gnome-tweaks"
+        system_python = "/usr/bin/python3"
+        # `/usr/bin/gnome-tweaks` is a Python script (`#!/usr/bin/env python3`) requiring
+        # system PyGObject (`gi`/`gtweak`); invoke with `/usr/bin/python3` when available
+        # so pyenv/venv/conda shims never hijack it.
+        if Path(system_python).is_file() and Path(tweaks_path).is_file():
+            program = system_python
+            args = [tweaks_path]
+        else:
+            program = tweaks_path
+            args = []
         self._enqueue_and_start(
             TaskCommand(
                 title="Launch GNOME Tweaks",
-                program="gnome-tweaks",
-                args=[],
+                program=program,
+                args=args,
                 requires_root=False,
             )
         )

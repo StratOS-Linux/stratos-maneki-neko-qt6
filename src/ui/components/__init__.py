@@ -18,6 +18,12 @@ from src.ui.components.header_bar import (
     HeaderStepButton,
     RescueBanner,
 )
+from src.ui.components.progress_widgets import (
+    AnimatedProgressBar,
+    StatusSpinner,
+    TaskProgressList,
+    TaskProgressRow,
+)
 from src.ui.components.terminal_drawer import (
     ConsolePanel,
     KnobSplitter,
@@ -30,6 +36,7 @@ __all__ = [
     "AdwActionRow",
     "AdwCarouselWidget",
     "AdwPreferencesGroup",
+    "AnimatedProgressBar",
     "CarouselIndicatorDots",
     "CarouselNavButton",
     "ConsolePanel",
@@ -42,6 +49,9 @@ __all__ = [
     "KnobSplitterHandle",
     "RescueBanner",
     "SourcePillBar",
+    "StatusSpinner",
+    "TaskProgressList",
+    "TaskProgressRow",
     "TerminalDrawer",
     "ToggleSwitch",
 ]

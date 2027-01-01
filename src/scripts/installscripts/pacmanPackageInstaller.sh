@@ -49,14 +49,23 @@ if [ "$SYNC_REPOS" = true ]; then
     fi
 fi
 
+emit_progress() {
+    local target="$1" phase="$2" state="$3" detail="$4" percent="$5"
+    printf '@@PROGRESS {"target":"%s","source":"pacman","phase":"%s","state":"%s","percent":%s,"detail":"%s"}\n' \
+        "$target" "$phase" "$state" "$percent" "$detail"
+}
+
 package_index=1
 for pkg in "${PACKAGES[@]}"; do
     echo -e "\n==> Installing package $package_index/$TOTAL_PACKAGES: $pkg"
+    emit_progress "$pkg" "installing" "running" "Installing via Pacman..." "null"
     if pacman -S --noconfirm --needed "$pkg"; then
         echo "[OK] $pkg installed successfully."
+        emit_progress "$pkg" "done" "done" "Installed" "100"
         SUCCESS_COUNT=$((SUCCESS_COUNT + 1))
     else
         echo "[ERROR] Failed to install $pkg" >&2
+        emit_progress "$pkg" "failed" "failed" "Install failed" "null"
         FAILED_PACKAGES+=("$pkg")
     fi
     package_index=$((package_index + 1))

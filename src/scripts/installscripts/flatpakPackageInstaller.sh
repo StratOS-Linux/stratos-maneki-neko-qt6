@@ -33,14 +33,23 @@ fi
 
 echo "==> Starting Flatpak installation for $TOTAL_PACKAGES package(s) ($SCOPE_DESC)..."
 
+emit_progress() {
+    local target="$1" phase="$2" state="$3" detail="$4" percent="$5"
+    printf '@@PROGRESS {"target":"%s","source":"flatpak","phase":"%s","state":"%s","percent":%s,"detail":"%s"}\n' \
+        "$target" "$phase" "$state" "$percent" "$detail"
+}
+
 package_index=1
 for pkg in "${PACKAGES[@]}"; do
     echo -e "\n==> Installing package $package_index/$TOTAL_PACKAGES: $pkg ($SCOPE_DESC)"
+    emit_progress "$pkg" "installing" "running" "Installing ($SCOPE_DESC)..." "null"
     if flatpak install flathub "$INSTALL_SCOPE" --noninteractive --assumeyes "$pkg"; then
         echo "[OK] $pkg installed successfully ($SCOPE_DESC)."
+        emit_progress "$pkg" "done" "done" "Installed" "100"
         SUCCESS_COUNT=$((SUCCESS_COUNT + 1))
     else
         echo "[ERROR] Failed to install $pkg ($SCOPE_DESC)" >&2
+        emit_progress "$pkg" "failed" "failed" "Install failed" "null"
         FAILED_PACKAGES+=("$pkg")
     fi
     package_index=$((package_index + 1))

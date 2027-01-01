@@ -485,6 +485,8 @@ depends=(
     'python-pyqt6'
     'qt6-wayland'   # Wayland platform plugin (GNOME, Hyprland, Niri, SwayFX)
     'qt6-svg'       # SVG icon rendering (stratmacs.svg, stratvim.svg, hicolor SVGs)
+    'qt6ct'         # System-wide Qt6 color palette sync & SetupPage config launcher
+    'gnome-tweaks'  # GNOME Shell font & appearance launcher on SetupPage
     'bash'          # Executes src/scripts/installscripts/*.sh
     'polkit'        # Provides pkexec for privileged pacman / AUR / brl actions
     'xdg-utils'     # Provides xdg-mime and xdg-open (default apps & WM configs)
@@ -494,10 +496,8 @@ depends=(
 optdepends=(
     'bedrock-linux: fetch/remove Arch, Fedora, and Ubuntu strata (brl)'
     'flatpak: install Flatpak apps and scan Flatpak .desktop exports'
-    'yay: build and install AUR packages via aurPackageBuilder.sh'
-    'qt6ct: system color palette sync and launchable Qt6 config tool'
+    'yay: build and batch-install AUR packages via privileged_batch_installer.py'
     'glib2: sync GNOME Shell interface font via gsettings'
-    'gnome-tweaks: launch GNOME Tweaks from SetupPage (GNOME edition)'
     'nwg-look: launch GTK theme settings from SetupPage (WM editions)'
     'kitty: optional terminal fallback for interactive TUI scripts'
     'foot: optional terminal fallback for interactive TUI scripts'
@@ -687,7 +687,7 @@ When building the Arch/StratOS `PKGBUILD`, optionally ship `/usr/share/polkit-1/
 
 ---
 
-## 12. Per-App Progress Tracking & Animated Loop Progress Plan *(Pending Review)*
+## 12. Per-App Progress Tracking & Animated Loop Progress Plan *(Implemented)*
 
 > **Problem:** Because all privileged installs (`pacman`, `--system` Flatpak, and `aur`) now run inside a single consolidated `pkexec` batch task (`total = 1`), the console's progress bar sits frozen at `0/1` (`0%`) during the entire download/compile/install lifecycle and only jumps to `100%` at the very end. Long AUR builds (`makepkg`, `git clone`, `ninja`) also lack an active looping motion cue, making the app appear stalled.
 >

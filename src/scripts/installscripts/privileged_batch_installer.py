@@ -25,6 +25,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import shutil
 import signal
 import socket
@@ -47,6 +48,31 @@ FRAME_EXIT = b"X"
 
 # Linux SO_PEERCRED constant (standard across x86_64/aarch64 Linux kernels)
 SO_PEERCRED = getattr(socket, "SO_PEERCRED", 17)
+
+_MAKING_PKG_RE = re.compile(r"Making package:\s+([^\s]+)")
+_FINISHED_PKG_RE = re.compile(r"Finished making:\s+([^\s]+)")
+
+
+def emit_progress(
+    target: str,
+    source: str,
+    phase: str,
+    state: str,
+    detail: str = "",
+    percent: int | None = None,
+) -> None:
+    """Emit a single-line structured @@PROGRESS marker for TaskRunner (stripped from log view)."""
+    payload = json.dumps(
+        {
+            "target": target,
+            "source": source,
+            "phase": phase,
+            "state": state,
+            "percent": percent,
+            "detail": detail,
+        }
+    )
+    print(f"@@PROGRESS {payload}", flush=True)
 
 
 def validate_pacman_argv(argv: object) -> tuple[bool, str]:
@@ -162,12 +188,14 @@ class PacmanBridgeServer:
         *,
         pacman_binary: str = PACMAN_BIN,
         command_runner: Callable[[list[str]], subprocess.Popen[bytes]] | None = None,
+        on_pacman_invoke: Callable[[list[str]], None] | None = None,
     ) -> None:
         self.socket_path = socket_path
         self.target_uid = target_uid
         self.target_gid = target_gid
         self.pacman_binary = pacman_binary
         self._command_runner = command_runner
+        self._on_pacman_invoke = on_pacman_invoke
 
         self._stop_event = threading.Event()
         self._server_sock: socket.socket | None = None
@@ -274,6 +302,11 @@ class PacmanBridgeServer:
                 return
 
             exec_argv = [self.pacman_binary, *argv[1:]]
+            if self._on_pacman_invoke is not None:
+                try:
+                    self._on_pacman_invoke(list(argv[1:]))
+                except Exception:
+                    pass
             if self._command_runner is not None:
                 proc = self._command_runner(exec_argv)
             else:
@@ -543,10 +576,35 @@ def main(argv: Sequence[str] | None = None) -> int:
             client_script = bridge_dir / "pacman_bridge.py"
             write_bridge_client_script(client_script, sock_path)
 
+            aur_targets_list = list(args.aur)
+            active_aur_pkg: list[str] = [aur_targets_list[0]]
+            built_aur_pkgs: set[str] = set()
+
+            def _match_aur_target(candidate: str) -> str | None:
+                for tgt in aur_targets_list:
+                    if candidate == tgt or candidate.startswith(f"{tgt}-") or tgt.startswith(candidate):
+                        return tgt
+                return None
+
+            def _on_pacman_invoke(p_args: list[str]) -> None:
+                joined = " ".join(p_args)
+                if "-U" in p_args:
+                    for tgt in aur_targets_list:
+                        if tgt in joined or tgt in built_aur_pkgs:
+                            emit_progress(
+                                tgt, "aur", "installing", "running", "Installing built package..."
+                            )
+                elif "-S" in p_args and "--asdeps" in p_args:
+                    cur = active_aur_pkg[0]
+                    emit_progress(
+                        cur, "aur", "downloading", "running", "Installing dependencies..."
+                    )
+
             bridge_server = PacmanBridgeServer(
                 socket_path=sock_path,
                 target_uid=uid,
                 target_gid=gid,
+                on_pacman_invoke=_on_pacman_invoke,
             )
 
             try:
@@ -555,6 +613,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     f"\n==> Building & batch-installing {len(args.aur)} AUR package(s) as '{user_pw.pw_name}' "
                     f"in {run_dir} ({reason_desc})...",
                     flush=True,
+                )
+                emit_progress(
+                    aur_targets_list[0], "aur", "downloading", "running", "Resolving AUR metadata..."
                 )
 
                 yay_cmd = [
@@ -590,10 +651,65 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "--skippgpcheck",
                     *args.aur,
                 ]
-                yay_rc = _run_step(yay_cmd)
+
+                # Stream yay stdout/stderr verbatim (never masking errors!) while observing lifecycle phases
+                proc = subprocess.Popen(
+                    yay_cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    errors="replace",
+                    bufsize=1,
+                )
+                active_child = proc
+                try:
+                    assert proc.stdout is not None
+                    for raw_line in proc.stdout:
+                        sys.stdout.write(raw_line)
+                        sys.stdout.flush()
+
+                        m_make = _MAKING_PKG_RE.search(raw_line)
+                        if m_make:
+                            matched = _match_aur_target(m_make.group(1))
+                            if matched:
+                                active_aur_pkg[0] = matched
+                                emit_progress(matched, "aur", "building", "running", "Building...")
+                            continue
+
+                        m_fin = _FINISHED_PKG_RE.search(raw_line)
+                        if m_fin:
+                            matched = _match_aur_target(m_fin.group(1))
+                            if matched:
+                                built_aur_pkgs.add(matched)
+                                emit_progress(
+                                    matched, "aur", "built", "running", "Built — queued for install"
+                                )
+                            continue
+
+                        if "Retrieving sources..." in raw_line:
+                            emit_progress(
+                                active_aur_pkg[0],
+                                "aur",
+                                "downloading",
+                                "running",
+                                "Downloading sources...",
+                            )
+                        elif "Starting build()..." in raw_line:
+                            emit_progress(
+                                active_aur_pkg[0], "aur", "building", "running", "Compiling..."
+                            )
+                        elif "Entering fakeroot environment..." in raw_line:
+                            emit_progress(
+                                active_aur_pkg[0], "aur", "building", "running", "Packaging..."
+                            )
+                    yay_rc = proc.wait()
+                finally:
+                    active_child = None
 
                 if yay_rc != 0:
                     overall_failed = True
+                    salvaged_targets: set[str] = set()
                     # Best-effort salvage: if not cancelled, install any completed .pkg.tar.* archives
                     if not cancelled:
                         built_archives = find_built_pkg_archives(run_dir, args.aur)
@@ -604,7 +720,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                                 f"already-built package archive(s): {names}",
                                 flush=True,
                             )
-                            _run_step(
+                            for arc in built_archives:
+                                matched = _match_aur_target(arc.parent.name) or _match_aur_target(arc.name)
+                                if matched:
+                                    emit_progress(
+                                        matched, "aur", "installing", "running", "Installing built package..."
+                                    )
+                            salvage_rc = _run_step(
                                 [
                                     PACMAN_BIN,
                                     "-U",
@@ -613,9 +735,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                                     *[str(p) for p in built_archives],
                                 ]
                             )
+                            if salvage_rc == 0:
+                                for arc in built_archives:
+                                    matched = _match_aur_target(arc.parent.name) or _match_aur_target(arc.name)
+                                    if matched:
+                                        salvaged_targets.add(matched)
+                                        emit_progress(matched, "aur", "done", "done", "Installed", 100)
+                        for tgt in aur_targets_list:
+                            if tgt not in salvaged_targets:
+                                emit_progress(tgt, "aur", "failed", "failed", "Build/install failed")
                     else:
                         print("==> AUR installation cancelled by user.", flush=True)
+                        for tgt in aur_targets_list:
+                            emit_progress(tgt, "aur", "failed", "failed", "Cancelled")
                 else:
+                    for tgt in aur_targets_list:
+                        emit_progress(tgt, "aur", "done", "done", "Installed", 100)
                     print("==> All requested AUR packages built and installed successfully!", flush=True)
             finally:
                 # Wait cleanly for any in-flight pacman commit so /var/lib/pacman/db.lck stays clean

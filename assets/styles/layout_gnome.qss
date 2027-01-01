@@ -304,3 +304,33 @@ QPushButton#ConsoleToolButton {
     font-weight: bold;
 }
 
+QFrame#TaskProgressRow {
+    background-color: palette(window);
+    border: 1px solid palette(mid);
+    border-radius: 8px;
+}
+
+QLabel#SourceMicroBadge {
+    background-color: palette(alternate-base);
+    color: palette(window-text);
+    border: 1px solid palette(mid);
+    border-radius: 5px;
+    padding: 1px 6px;
+    font-size: 8pt;
+    font-weight: bold;
+}
+
+QPushButton#ConsoleLogsToggle {
+    background-color: transparent;
+    color: palette(window-text);
+    border: none;
+    border-radius: 6px;
+    padding: 2px 4px;
+    text-align: left;
+    font-weight: bold;
+}
+
+QPushButton#ConsoleLogsToggle:hover {
+    background-color: palette(alternate-base);
+}
+
