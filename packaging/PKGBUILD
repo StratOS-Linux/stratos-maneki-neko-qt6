@@ -1,0 +1,102 @@
+# Maintainer: StratOS Linux Team <https://github.com/StratOS-Linux>
+pkgname=stratos-maneki-neko
+pkgver=2.0.0
+pkgrel=1
+pkgdesc="StratOS Linux Welcome, System Setup & Curated Software Companion (PyQt6)"
+arch=('any')
+url="https://github.com/adithyasunil04/stratos-maneki-neko-qt6"
+license=('GPL-3.0-or-later')
+depends=(
+    'python'
+    'python-pyqt6'
+    'qt6-wayland'
+    'qt6-svg'
+    'qt6ct'
+    'gnome-tweaks'
+    'bash'
+    'polkit'
+    'xdg-utils'
+    'pacman'
+    'util-linux'
+)
+optdepends=(
+    'bedrock-linux: fetch/remove Arch, Fedora, and Ubuntu strata (brl)'
+    'flatpak: install Flatpak apps and register Flathub / custom Flatpak remotes'
+    'yay: build and batch-install AUR packages via privileged_batch_installer.py'
+    'glib2: sync GNOME Shell interface font via gsettings'
+    'nwg-look: launch GTK theme settings from SetupPage (WM editions)'
+    'kitty: optional terminal fallback for interactive TUI scripts'
+    'foot: optional terminal fallback for interactive TUI scripts'
+    'alacritty: optional terminal fallback for interactive TUI scripts'
+    'gnome-terminal: optional terminal fallback for interactive TUI scripts'
+)
+provides=('maneki-neko')
+conflicts=('maneki-neko')
+options=('!strip' '!debug')
+
+package() {
+    local src_root="${MANEKI_SRC_DIR:-$startdir/..}"
+    local opt_dir="$pkgdir/opt/maneki-neko"
+
+    install -dm755 "$opt_dir"
+
+    # 1. Install application payload into /opt/maneki-neko
+    cp -r "$src_root/src" "$opt_dir/src"
+    cp -r "$src_root/data" "$opt_dir/data"
+    cp -r "$src_root/assets" "$opt_dir/assets"
+
+    # Strip any local bytecode caches before compiling clean .pyc for /opt/maneki-neko
+    find "$opt_dir" -type d -name '__pycache__' -exec rm -rf {} +
+    find "$opt_dir" -type f -name '*.pyc' -delete
+
+    # Normalize permissions on /opt/maneki-neko
+    find "$opt_dir" -type d -exec chmod 755 {} +
+    find "$opt_dir" -type f -exec chmod 644 {} +
+    chmod 755 "$opt_dir/src/main.py"
+    chmod 755 "$opt_dir/src/scripts/installscripts/"*.sh
+    chmod 755 "$opt_dir/src/scripts/installscripts/privileged_batch_installer.py"
+
+    # Pre-compile Python bytecode so read-only /opt/maneki-neko starts fast and uninstalls cleanly
+    python3 -m compileall -q -f -d /opt/maneki-neko/src "$opt_dir/src"
+
+    # 2. Install /usr/bin/maneki-neko wrapper launcher
+    install -Dm755 "$src_root/packaging/maneki-neko.sh" "$pkgdir/usr/bin/maneki-neko"
+
+    # 3. Install FreeDesktop .desktop application entry and XDG autostart entry
+    install -Dm644 "$src_root/packaging/maneki-neko.desktop" \
+        "$pkgdir/usr/share/applications/maneki-neko.desktop"
+    install -Dm644 "$src_root/packaging/maneki-neko-autostart.desktop" \
+        "$pkgdir/etc/xdg/autostart/maneki-neko.desktop"
+
+    # 4. Install Polkit policy (auth_admin_keep scoped strictly to privileged_batch_installer.py)
+    install -Dm644 "$src_root/packaging/org.stratos.manekineko.policy" \
+        "$pkgdir/usr/share/polkit-1/actions/org.stratos.manekineko.policy"
+
+    # 5. Install hicolor application icons (48, 64, 128, 256) + pixmaps fallback
+    local icon_src="$src_root/assets/images/maneki_neko.png"
+    install -Dm644 "$icon_src" "$pkgdir/usr/share/pixmaps/maneki-neko.png"
+    QT_QPA_PLATFORM=offscreen python3 - "$icon_src" "$pkgdir/usr/share/icons/hicolor" << 'PYEOF'
+import sys
+from pathlib import Path
+from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QImage
+
+src_path = Path(sys.argv[1])
+hicolor_root = Path(sys.argv[2])
+img = QImage(str(src_path))
+if img.isNull():
+    raise SystemExit(f"Failed to load icon image: {src_path}")
+
+for size in (48, 64, 128, 256):
+    out_dir = hicolor_root / f"{size}x{size}" / "apps"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    scaled = img.scaled(
+        size,
+        size,
+        Qt.AspectRatioMode.KeepAspectRatio,
+        Qt.TransformationMode.SmoothTransformation,
+    )
+    if not scaled.save(str(out_dir / "maneki-neko.png"), "PNG"):
+        raise SystemExit(f"Failed to save {size}x{size} icon")
+PYEOF
+}

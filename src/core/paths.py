@@ -24,15 +24,14 @@ STYLES_DIR: Path = ASSETS_DIR / "styles"
 SCRIPTS_DIR: Path = ROOT_DIR / "src" / "scripts"
 INSTALL_SCRIPTS_DIR: Path = SCRIPTS_DIR / "installscripts"
 
-# Legacy repository fallback path for local development
-LEGACY_PNG_DIR: Path = Path("/home/aadi/stratOS-maneki-neko/src/png")
-
-# User configuration paths
+# User & system configuration paths
 USER_CONFIG_DIR: Path = Path.home() / ".config" / "maneki-neko"
 USER_SETTINGS_FILE: Path = USER_CONFIG_DIR / "settings.json"
 QT6CT_CONFIG_FILE: Path = Path.home() / ".config" / "qt6ct" / "qt6ct.conf"
 AUTOSTART_DIR: Path = Path.home() / ".config" / "autostart"
-AUTOSTART_DESKTOP_FILE: Path = AUTOSTART_DIR / "maneki_neko.desktop"
+AUTOSTART_DESKTOP_FILE: Path = AUTOSTART_DIR / "maneki-neko.desktop"
+LEGACY_AUTOSTART_DESKTOP_FILE: Path = AUTOSTART_DIR / "maneki_neko.desktop"
+SYSTEM_AUTOSTART_DESKTOP_FILE: Path = Path("/etc/xdg/autostart/maneki-neko.desktop")
 
 DEFAULT_USER_SETTINGS: dict[str, Any] = {
     "theme": "system",
@@ -62,16 +61,6 @@ def register_qt_search_paths() -> None:
     app_icon_paths = [str(APP_ICONS_DIR)]
     image_paths = [str(IMAGES_DIR), str(ICONS_DIR)]
 
-    if LEGACY_PNG_DIR.is_dir():
-        icon_paths.append(str(LEGACY_PNG_DIR))
-        image_paths.append(str(LEGACY_PNG_DIR))
-        legacy_app_icons = LEGACY_PNG_DIR / "app_icons"
-        if legacy_app_icons.is_dir():
-            app_icon_paths.append(str(legacy_app_icons))
-        legacy_features = LEGACY_PNG_DIR / "StrataOS features images"
-        if legacy_features.is_dir():
-            image_paths.append(str(legacy_features))
-
     QtCore.QDir.setSearchPaths("icons", icon_paths)
     QtCore.QDir.setSearchPaths("appicons", app_icon_paths)
     QtCore.QDir.setSearchPaths("images", image_paths)
@@ -96,10 +85,6 @@ def resolve_asset(relative_path: str) -> Path:
         IMAGES_DIR / clean_rel,
         IMAGES_DIR / "StrataOS features images" / clean_rel,
     ]
-    if LEGACY_PNG_DIR.is_dir():
-        candidates.append(LEGACY_PNG_DIR / clean_rel)
-        candidates.append(LEGACY_PNG_DIR / "app_icons" / clean_rel)
-        candidates.append(LEGACY_PNG_DIR / "StrataOS features images" / clean_rel)
 
     for candidate in candidates:
         if candidate.is_file():

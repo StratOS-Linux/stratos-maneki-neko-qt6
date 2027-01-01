@@ -90,7 +90,7 @@ def main() -> int:
 
     priv_task, script_task = tasks
     assert priv_task.requires_root is True
-    assert priv_task.args[0].endswith("privileged_batch_installer.py")
+    assert priv_task.program.endswith("privileged_batch_installer.py")
     assert priv_task.display_command().startswith("pkexec ")
     assert "--pacman" in priv_task.args and "firefox" in priv_task.args and "mpv" in priv_task.args
     assert "--flatpak-system" in priv_task.args and "org.onlyoffice.desktopeditors" in priv_task.args

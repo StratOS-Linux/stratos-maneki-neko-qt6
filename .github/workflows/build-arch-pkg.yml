@@ -1,0 +1,189 @@
+name: Build Arch Linux Package
+
+on:
+  push:
+    branches: [master, main]
+    tags: ["v*"]
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional version override for manual runs (e.g. 2.0.0.pilot.1)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-test:
+    name: Test, Build & Smoke-Test Arch Package
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+      options: --user root
+
+    steps:
+      - name: Install Arch build, runtime & lint dependencies
+        run: |
+          pacman-key --init
+          pacman-key --populate archlinux
+          pacman -Sy --noconfirm archlinux-keyring
+          pacman -Syu --noconfirm --needed \
+            git \
+            python \
+            python-pyqt6 \
+            qt6-wayland \
+            qt6-svg \
+            qt6ct \
+            gnome-tweaks \
+            polkit \
+            xdg-utils \
+            util-linux \
+            namcap \
+            desktop-file-utils \
+            libxml2 \
+            ttf-jetbrains-mono \
+            cantarell-fonts
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create non-root builder user
+        run: |
+          useradd -m builder
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+
+      - name: Validate desktop entries, Polkit policy & shell scripts
+        run: |
+          desktop-file-validate packaging/maneki-neko.desktop
+          desktop-file-validate packaging/maneki-neko-autostart.desktop
+          xmllint --noout packaging/org.stratos.manekineko.policy
+          bash -n packaging/maneki-neko.sh src/scripts/installscripts/*.sh
+
+      - name: Run headless PyQt6 test suites (system python-pyqt6)
+        run: |
+          su - builder -c "cd '$GITHUB_WORKSPACE' && QT_QPA_PLATFORM=offscreen python3 test_env/test_core_env.py"
+          su - builder -c "cd '$GITHUB_WORKSPACE' && QT_QPA_PLATFORM=offscreen python3 test_env/test_phase2_ui.py"
+          su - builder -c "cd '$GITHUB_WORKSPACE' && QT_QPA_PLATFORM=offscreen python3 test_env/test_full_app.py"
+          su - builder -c "cd '$GITHUB_WORKSPACE' && QT_QPA_PLATFORM=offscreen python3 test_env/test_responsive_layout.py"
+          su - builder -c "cd '$GITHUB_WORKSPACE' && QT_QPA_PLATFORM=offscreen python3 test_env/test_console_detach.py"
+          su - builder -c "cd '$GITHUB_WORKSPACE' && QT_QPA_PLATFORM=offscreen python3 test_env/test_batch_orchestrator.py"
+          su - builder -c "cd '$GITHUB_WORKSPACE' && QT_QPA_PLATFORM=offscreen python3 test_env/test_progress_display.py"
+
+      - name: Compute Arch-compliant pkgver
+        id: version
+        run: |
+          if [ -n "${{ github.event.inputs.release_tag }}" ]; then
+            RAW_VER="${{ github.event.inputs.release_tag }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RAW_VER="${GITHUB_REF#refs/tags/v}"
+          else
+            REV_COUNT=$(git rev-list --count HEAD)
+            SHORT_SHA=$(git rev-parse --short HEAD)
+            RAW_VER="2.0.0.r${REV_COUNT}.${SHORT_SHA}"
+          fi
+          # Arch pkgver cannot contain hyphens; normalize '-' -> '.'
+          PKGVER="${RAW_VER//-/.}"
+          echo "pkgver=${PKGVER}" >> "$GITHUB_OUTPUT"
+          echo "Computed pkgver: ${PKGVER}"
+
+      - name: Build .pkg.tar.zst with makepkg
+        run: |
+          mkdir -p /tmp/maneki-build /tmp/maneki-out
+          cp -r packaging/* /tmp/maneki-build/
+          sed -i "s/^pkgver=.*/pkgver=${{ steps.version.outputs.pkgver }}/" /tmp/maneki-build/PKGBUILD
+          chown -R builder:builder /tmp/maneki-build /tmp/maneki-out
+
+          su - builder -c "cd /tmp/maneki-build && MANEKI_SRC_DIR='$GITHUB_WORKSPACE' PKGDEST=/tmp/maneki-out makepkg -f --noconfirm --nodeps"
+
+          ls -lh /tmp/maneki-out/
+          (cd /tmp/maneki-out && sha256sum *.pkg.tar.zst > SHA256SUMS)
+          cat /tmp/maneki-out/SHA256SUMS
+
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp /tmp/maneki-out/*.pkg.tar.zst /tmp/maneki-out/SHA256SUMS "$GITHUB_WORKSPACE/dist/"
+
+      - name: Lint PKGBUILD and built package with namcap
+        run: |
+          namcap /tmp/maneki-build/PKGBUILD || true
+          namcap /tmp/maneki-out/*.pkg.tar.zst || true
+
+      - name: Clean-room pacman install & post-install smoke test
+        run: |
+          pacman -U --noconfirm /tmp/maneki-out/*.pkg.tar.zst
+
+          test -x /usr/bin/maneki-neko
+          test -x /opt/maneki-neko/src/main.py
+          test -x /opt/maneki-neko/src/scripts/installscripts/privileged_batch_installer.py
+          test -f /usr/share/applications/maneki-neko.desktop
+          test -f /etc/xdg/autostart/maneki-neko.desktop
+          test -f /usr/share/polkit-1/actions/org.stratos.manekineko.policy
+          test -f /usr/share/icons/hicolor/256x256/apps/maneki-neko.png
+          test -f /usr/share/pixmaps/maneki-neko.png
+
+          # Verify installed /opt/maneki-neko launches headlessly as non-root user
+          su - builder -c 'QT_QPA_PLATFORM=offscreen python3 -' << 'PYEOF'
+          import sys
+          sys.path.insert(0, "/opt/maneki-neko")
+          from PyQt6 import QtWidgets
+          from src.core.environment import detect_edition
+          from src.core.paths import ROOT_DIR, register_qt_search_paths
+          from src.core.theme_manager import ThemeManager
+          from src.ui.main_window import MainWindow
+          assert str(ROOT_DIR) == "/opt/maneki-neko", ROOT_DIR
+          app = QtWidgets.QApplication([])
+          register_qt_search_paths()
+          env = detect_edition("gnome", persist_cache=False)
+          tm = ThemeManager(app, env, initial_theme_override="tokyonight-dark")
+          win = MainWindow(theme_manager=tm, dry_run=True)
+          win.show()
+          win.close()
+          print("[PASS] Clean-room /opt/maneki-neko smoke test succeeded!")
+          PYEOF
+
+      - name: Upload Arch package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: stratos-maneki-neko-${{ steps.version.outputs.pkgver }}
+          path: |
+            dist/*.pkg.tar.zst
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build-and-test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download built package artifact
+        uses: actions/download-artifact@v4
+        with:
+          pattern: stratos-maneki-neko-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Determine prerelease flag
+        id: relmeta
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          if [[ "$TAG" == *"-"* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub Release with .pkg.tar.zst
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ steps.relmeta.outputs.prerelease }}
+          generate_release_notes: true
+          files: |
+            release-assets/*.pkg.tar.zst
+            release-assets/SHA256SUMS

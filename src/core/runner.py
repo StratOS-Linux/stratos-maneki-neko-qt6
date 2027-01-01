@@ -556,14 +556,11 @@ class TaskRunner(QtCore.QObject):
         user_flatpaks = [] if system_wide_flatpak else flatpak_pkgs
 
         # 1. Single consolidated pkexec batch for Pacman + System Flatpak + AUR (1 password prompt)
+        # Invokes `privileged_batch_installer.py` directly (shebang `#!/usr/bin/python3`, chmod 755)
+        # so Polkit's `org.freedesktop.policykit.exec.path` scopes `auth_admin_keep` strictly to it.
         if pacman_pkgs or system_flatpaks or aur_pkgs:
             orchestrator = str(INSTALL_SCRIPTS_DIR / "privileged_batch_installer.py")
-            python_bin = (
-                "/usr/bin/python3"
-                if Path("/usr/bin/python3").is_file()
-                else (shutil.which("python3") or sys.executable)
-            )
-            batch_args: list[str] = [orchestrator]
+            batch_args: list[str] = []
             summary_parts: list[str] = []
             batch_items: list[TaskItemSpec] = []
 
@@ -594,7 +591,7 @@ class TaskRunner(QtCore.QObject):
             tasks.append(
                 TaskCommand(
                     title=f"Install system packages ({', '.join(summary_parts)})",
-                    program=python_bin,
+                    program=orchestrator,
                     args=batch_args,
                     requires_root=True,
                     items=batch_items,

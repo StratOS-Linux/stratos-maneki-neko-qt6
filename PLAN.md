@@ -834,3 +834,186 @@ flowchart LR
    - `AnimatedProgressBar` enters looping indeterminate mode during builds, updates smoothly on per-app completion (`1/3` → `2/3` → `3/3`), and stops its timer on completion/hide.
    - `TaskProgressList` tracks per-app states (`queued` → `building` → `installing` → `done` / `failed`) accurately across multi-app batches and reparenting (`docked` ↔ `detached`).
    - Visual offscreen screenshot verification across GNOME & WM editions (dark & light themes) with multiple queued/building/completed apps.
+
+
+---
+
+## 13. Arch Linux Packaging (`/opt/maneki-neko`), Desktop Registration, GitHub Actions CI & StratOS ISO Submodule Plan *(Implemented)*
+
+> **Goal:** Package **StratOS Maneki Neko (PyQt6)** as a clean, lint-passing Arch Linux package (`stratos-maneki-neko`) installed to **`/opt/maneki-neko`** with full desktop registration (`.desktop`, hicolor icons, `/usr/bin/maneki-neko` launcher, Polkit `auth_admin_keep` policy, XDG autostart), automated **GitHub Actions** `.pkg.tar.zst` builds & releases, and seamless integration as a **Git submodule** inside the StratOS `archiso` build repository.
+
+---
+
+### 13.1 Pre-Packaging Code Cleanup (Required Before Building Package)
+Audit of [`src/core/paths.py`](file:///home/aadi/stratos-maneki-neko-qt6/src/core/paths.py) and [`src/core/autostart.py`](file:///home/aadi/stratos-maneki-neko-qt6/src/core/autostart.py) found three small items to fix so `/opt/maneki-neko` (read-only `root:root`) works cleanly on any user's machine:
+
+1. **Fix `autostart.py` launcher path & system-autostart override (`Hidden=true`):**
+   - Currently [`autostart.py`](file:///home/aadi/stratos-maneki-neko-qt6/src/core/autostart.py#L22) points `Exec=` at `ROOT_DIR / "main.py"` (which doesn't exist — the entrypoint is `src/main.py` or `/usr/bin/maneki-neko`).
+   - Update `autostart.py` to:
+     - Prefer `Exec=/usr/bin/maneki-neko` and `Icon=maneki-neko` when installed at `/opt/maneki-neko` (falling back to `f"{sys.executable} {ROOT_DIR / 'src' / 'main.py'}"` and resolved PNG path in dev checkouts).
+     - Standardize the autostart filename to `maneki-neko.desktop` (matching `/etc/xdg/autostart/maneki-neko.desktop` and `app.setDesktopFileName("maneki-neko")`).
+     - Properly support FreeDesktop system autostart disabling: if `/etc/xdg/autostart/maneki-neko.desktop` is installed by the package, turning **"Launch at Startup"** OFF writes `Hidden=true` into `~/.config/autostart/maneki-neko.desktop` (instead of only unlinking it, which would otherwise let `/etc/xdg/autostart/` keep firing!), and `is_autostart_enabled()` checks both user override and `/etc/xdg/autostart/`.
+2. **Remove hardcoded developer fallback path in [`paths.py`](file:///home/aadi/stratos-maneki-neko-qt6/src/core/paths.py#L26):**
+   - Remove `LEGACY_PNG_DIR = Path("/home/aadi/stratOS-maneki-neko/src/png")` since all icons and images are self-contained inside `assets/`.
+3. **Ensure `assets/` icon sizes for FreeDesktop `hicolor` theme:**
+   - Generate crisp resized PNG icons (`48x48`, `64x64`, `128x128`, `256x256`) from `assets/images/maneki_neko.png` during `PKGBUILD` `package()` (or ship pre-sized icons under `packaging/icons/`) so GNOME Shell, Waybar/launcher menus, and Alt-Tab always display a razor-sharp `maneki-neko` icon.
+
+---
+
+### 13.2 Target Installation Layout (`/opt/maneki-neko` + System Integration)
+
+All packaging templates live in a clean `packaging/` directory inside this repository:
+
+```text
+packaging/
+├── PKGBUILD                                 # Arch Linux package recipe (arch=('any'))
+├── maneki-neko.sh                           # Installed as /usr/bin/maneki-neko
+├── maneki-neko.desktop                      # Installed as /usr/share/applications/maneki-neko.desktop
+├── maneki-neko-autostart.desktop            # Installed as /etc/xdg/autostart/maneki-neko.desktop
+└── org.stratos.manekineko.policy            # Installed as /usr/share/polkit-1/actions/...
+```
+
+#### Installed Filesystem Map (Owned by `root:root`)
+| Installed Path | Permissions | Purpose |
+| :--- | :---: | :--- |
+| `/opt/maneki-neko/src/` | `0755` / `0644` | Python application modules + precompiled `__pycache__/*.pyc` (via `python -m compileall`) |
+| `/opt/maneki-neko/src/main.py` | `0755` | Executable PyQt6 entrypoint |
+| `/opt/maneki-neko/src/scripts/installscripts/*` | `0755` | `privileged_batch_installer.py`, `pacmanPackageInstaller.sh`, `flatpakPackageInstaller.sh`, `aurPackageInstaller.sh`, `aurPackageBuilder.sh` |
+| `/opt/maneki-neko/data/` | `0644` | `packages.json`, `flatpak_repos.json`, `themes.json`, `contributors.json` |
+| `/opt/maneki-neko/assets/` | `0644` | `icons/`, `images/`, `styles/layout_gnome.qss`, `styles/layout_wm.qss` |
+| `/usr/bin/maneki-neko` | `0755` | Wrapper launcher: `#!/bin/sh` → `exec /usr/bin/python3 /opt/maneki-neko/src/main.py "$@"` |
+| `/usr/share/applications/maneki-neko.desktop` | `0644` | Desktop app entry (`StartupWMClass=maneki-neko`, `Icon=maneki-neko` — matches `app.setDesktopFileName("maneki-neko")` on Wayland & X11!) |
+| `/etc/xdg/autostart/maneki-neko.desktop` | `0644` | First-boot autostart entry (cleanly disableable per-user via `Hidden=true`) |
+| `/usr/share/icons/hicolor/{48x48,64x64,128x128,256x256}/apps/maneki-neko.png` | `0644` | Standard FreeDesktop application icon |
+| `/usr/share/polkit-1/actions/org.stratos.manekineko.policy` | `0644` | Polkit `auth_admin_keep` policy for `/opt/maneki-neko/src/scripts/installscripts/privileged_batch_installer.py` (5-minute cached admin auth) |
+
+#### Key Desktop & Polkit Config Specs
+- **`packaging/maneki-neko.desktop`:**
+  ```ini
+  [Desktop Entry]
+  Type=Application
+  Version=1.0
+  Name=StratOS Welcome
+  GenericName=StratOS Companion & Software Installer
+  Comment=Welcome, System Setup & Curated Software Companion for StratOS Linux
+  Exec=/usr/bin/maneki-neko
+  Icon=maneki-neko
+  Terminal=false
+  Categories=System;
+  Keywords=stratos;welcome;maneki;neko;installer;bedrock;strata;software;
+  StartupNotify=true
+  StartupWMClass=maneki-neko
+  ```
+- **`packaging/org.stratos.manekineko.policy`:**
+  - Action ID: `org.stratos.manekineko.batch-installer`
+  - Annotates `org.freedesktop.policykit.exec.path` = `/usr/bin/python3`?
+  - **Important Polkit subtlety:** `pkexec` matches `exec.path` against the *first* executable passed to `pkexec`. Because `privileged_batch_installer.py` has `#!/usr/bin/env python3` (changed to `#!/usr/bin/python3` in production!) and `chmod 0755`, invoking `pkexec /opt/maneki-neko/src/scripts/installscripts/privileged_batch_installer.py ...` directly (instead of `pkexec /usr/bin/python3 ...`) lets the Polkit policy scope `auth_admin_keep` **strictly to `/opt/maneki-neko/src/scripts/installscripts/privileged_batch_installer.py`** — NEVER granting broad `auth_admin_keep` to `/usr/bin/python3`! *(Update `TaskRunner.build_package_tasks()` accordingly when invoking the executable script directly!)*
+
+#### `packaging/PKGBUILD` Highlights
+- `pkgname=stratos-maneki-neko`
+- `arch=('any')` (pure Python + assets — single package supports `x86_64` and `aarch64`)
+- `depends`: `'python>=3.10'`, `'python-pyqt6'`, `'qt6-wayland'`, `'qt6-svg'`, `'qt6ct'`, `'gnome-tweaks'`, `'bash'`, `'polkit'`, `'xdg-utils'`, `'pacman'`, `'util-linux'` (for `runuser`)
+- `optdepends`: `'bedrock-linux'`, `'flatpak'`, `'yay'`, `'glib2'`, `'nwg-look'`
+- `package()` installs `/opt/maneki-neko` (excluding `.git`, `.venv`, `test_env`, `packaging`, `PLAN.md`), precompiles `.pyc` via `python -m compileall -q -f -d /opt/maneki-neko "$pkgdir/opt/maneki-neko/src"`, sets `0755` on scripts, and installs `/usr/bin/maneki-neko`, `.desktop`, autostart, icons, and Polkit `.policy`.
+- Works both **locally from a git checkout / ISO submodule** (using local source root `SOURCE_ROOT="${MANEKI_SRC_DIR:-..}"` or git tarball) AND inside **GitHub Actions**!
+
+---
+
+### 13.3 GitHub Actions CI/CD Pipeline (`.github/workflows/build-arch-pkg.yml`)
+
+```mermaid
+flowchart LR
+    Trigger["GitHub Trigger\n• push to master/main\n• tag v* (e.g. v2.0.0)\n• pull_request / manual dispatch"] --> Job1["Job 1: Headless Test Suite\n(archlinux:base-devel + python-pyqt6)\nRuns all 7 test_env/*.py tests\nwith QT_QPA_PLATFORM=offscreen"]
+
+    Job1 --> Job2["Job 2: Build & Lint Arch Package\n(archlinux:base-devel as non-root 'builder')\n1. Derive pkgver from tag or git rev\n2. makepkg -sf --noconfirm\n3. namcap PKGBUILD & *.pkg.tar.zst\n4. desktop-file-validate & xmllint policy"]
+
+    Job2 --> Job3["Job 3: Clean-Room Install Smoke Test\n1. pacman -U --noconfirm *.pkg.tar.zst\n2. Verify /opt/maneki-neko, /usr/bin/maneki-neko, icons\n3. Offscreen launch test of /usr/bin/maneki-neko --dry-run"]
+
+    Job3 --> Artifacts["Upload *.pkg.tar.zst + SHA256SUMS\n• Always uploaded as Workflow Artifacts\n• On v* tags: Create GitHub Release\n  (and optional dispatch to StratOS repo/ISO)"]
+```
+
+#### Pipeline Highlights
+- Runs inside the official **`archlinux:base-devel`** Docker container (`pacman -Syu --noconfirm` + `python-pyqt6`, `qt6-svg`, `namcap`, `desktop-file-utils`, `libxml2`, `imagemagick` or `python-pillow` for icon sizing).
+- Creates an unprivileged `builder` user (`useradd -m builder`) since `makepkg` forbids root execution.
+- Validates:
+  1. All 7 automated test suites against Arch's system `python-pyqt6`.
+  2. `desktop-file-validate` on `maneki-neko.desktop` and `maneki-neko-autostart.desktop`.
+  3. `xmllint --noout` on `org.stratos.manekineko.policy`.
+  4. `namcap` on both `PKGBUILD` and the built `stratos-maneki-neko-*.pkg.tar.zst`.
+  5. Real `pacman -U` installation + offscreen import/window smoke test from `/usr/bin/maneki-neko`.
+- Publishes `stratos-maneki-neko-<ver>-any.pkg.tar.zst` + `SHA256SUMS` as build artifacts on every commit, and creates a versioned **GitHub Release** whenever a `v*` tag is pushed.
+
+---
+
+### 13.4 Shipping via Git Submodule in the StratOS ISO Build Repository (`archiso`)
+
+Using this repository as a **Git submodule** inside the StratOS ISO repo guarantees every Arch/StratOS ISO build ships an exact, pinned, reproducible version of Maneki Neko installed cleanly through `pacman` (never ad-hoc `cp -r` hacks into `airootfs`!).
+
+#### 1. Adding & Updating the Submodule in `stratos-iso`
+```bash
+# Inside the StratOS ISO repository (one-time setup):
+git submodule add https://github.com/adithyasunil04/stratos-maneki-neko-qt6.git subrepos/stratos-maneki-neko-qt6
+git commit -m "feat(iso): add stratos-maneki-neko-qt6 submodule"
+
+# Whenever you want a future ISO build to pull the latest Maneki Neko commit:
+git submodule update --remote subrepos/stratos-maneki-neko-qt6
+git add subrepos/stratos-maneki-neko-qt6
+git commit -m "chore(iso): bump stratos-maneki-neko-qt6"
+```
+
+#### 2. ISO Build Integration Flow (`mkarchiso` + Local Pacman Repo)
+```mermaid
+flowchart TD
+    ISO["stratos-iso Repo\n(git checkout --recurse-submodules)"] --> Sub["subrepos/stratos-maneki-neko-qt6/packaging/"]
+    Sub -->|"1. Non-root makepkg -sf"| Pkg["stratos-maneki-neko-<ver>-any.pkg.tar.zst"]
+    Pkg -->|"2. repo-add stratos-local.db.tar.gz"| LocalRepo["work/local-repo/\n(Local Pacman Repository)"]
+    LocalRepo -->|"3. Referenced by releng/pacman.conf\n[stratos-local] Server = file://..."| MkArchISO["mkarchiso -v releng/\n(packages.x86_64 includes 'stratos-maneki-neko')"]
+    MkArchISO --> OutISO["StratOS Live/Install ISO\n• /opt/maneki-neko installed via pacman\n• All depends auto-resolved (python-pyqt6, qt6ct, gnome-tweaks, ...)\n• Registered in ISO's pacman DB for future upgrades!"]
+```
+
+#### 3. Concrete Files Needed in the `stratos-iso` Repository
+1. **Local repo builder snippet (in `stratos-iso/scripts/build_subrepos.sh`):**
+   ```bash
+   #!/usr/bin/env bash
+   set -euo pipefail
+   REPO_DIR="$(pwd)/work/local-repo"
+   mkdir -p "$REPO_DIR"
+
+   # Build stratos-maneki-neko from the pinned Git submodule as non-root builder
+   (
+     cd subrepos/stratos-maneki-neko-qt6/packaging
+     PKGDEST="$REPO_DIR" makepkg -sf --noconfirm --clean
+   )
+
+   # Generate/update the local pacman repository database
+   repo-add "$REPO_DIR/stratos-local.db.tar.gz" "$REPO_DIR"/*.pkg.tar.zst
+   ```
+2. **`releng/pacman.conf` (add at the bottom):**
+   ```ini
+   [stratos-local]
+   SigLevel = Optional TrustAll
+   Server = file:///workspace/work/local-repo
+   ```
+   *(Substitute the absolute path dynamically via `sed` in the ISO build script before running `mkarchiso`.)*
+3. **`releng/packages.x86_64`:**
+   ```text
+   stratos-maneki-neko
+   ```
+   *(Pacman automatically pulls `python-pyqt6`, `qt6-wayland`, `qt6-svg`, `qt6ct`, `gnome-tweaks`, `polkit`, `xdg-utils`, etc. from `depends`!)*
+4. **GitHub Actions in `stratos-iso` (`.github/workflows/build-iso.yml`):**
+   ```yaml
+   - uses: actions/checkout@v4
+     with:
+       submodules: recursive
+   ```
+   - Also ship the size-agnostic floating + center window rules from Section 9.2 in `releng/airootfs/etc/skel/.config/{hypr,sway,niri}/...` so Maneki Neko launches floating & centered on first boot across WM editions.
+5. **Post-Install Updates via Online `[stratos]` Repo (Optional Bonus):**
+   - Because `stratos-maneki-neko` is installed as a proper Pacman package inside the ISO, pushing a tagged release (`v2.x.y`) in this repo lets GitHub Actions publish the same `.pkg.tar.zst` into StratOS's hosted `[stratos]` Pacman repo so existing users receive updates seamlessly via `pacman -Syu`.
+
+---
+
+### 13.5 Implementation Order for This Phase
+1. **Step 1 — Packaging Prep:** Fix `src/core/autostart.py` (`/usr/bin/maneki-neko`, `maneki-neko.desktop`, `Hidden=true` system-autostart override), clean up `LEGACY_PNG_DIR` in `src/core/paths.py`, and invoke `privileged_batch_installer.py` directly via `pkexec` (with `#!/usr/bin/python3`) so the Polkit `auth_admin_keep` policy scopes tightly to that single script.
+2. **Step 2 — Packaging Files (`packaging/`):** Create `PKGBUILD`, `maneki-neko.sh`, `maneki-neko.desktop`, `maneki-neko-autostart.desktop`, and `org.stratos.manekineko.policy`.
+3. **Step 3 — GitHub Actions Workflow:** Create `.github/workflows/build-arch-pkg.yml` with headless test job, `makepkg` + `namcap` + `desktop-file-validate` + `xmllint` job, clean-room `pacman -U` smoke test, and Release upload on `v*` tags.
+4. **Step 4 — Local Validation:** Run `makepkg --printsrcinfo`, `desktop-file-validate`, `xmllint`, and local package build test (plus updated `autostart.py` unit tests) to verify everything builds cleanly before pushing.

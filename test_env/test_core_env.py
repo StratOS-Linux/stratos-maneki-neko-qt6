@@ -99,9 +99,56 @@ def test_font_parsing_and_edition_detection() -> None:
 
 
 def test_autostart_state() -> None:
-    print("\n=== 3. Testing Autostart Status Check ===")
+    print("\n=== 3. Testing Autostart Status & System-Override Logic ===")
     enabled = autostart.is_autostart_enabled()
-    print(f"  Autostart file   : {paths.AUTOSTART_DESKTOP_FILE} (enabled={enabled}) [OK]")
+    print(f"  Host autostart   : {paths.AUTOSTART_DESKTOP_FILE} (enabled={enabled})")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        user_file = tmp / "user" / "maneki-neko.desktop"
+        legacy_file = tmp / "user" / "maneki_neko.desktop"
+        system_file = tmp / "etc" / "maneki-neko.desktop"
+
+        # Case 1: User-only autostart (no /etc/xdg/autostart entry)
+        assert not autostart.is_autostart_enabled(
+            user_file=user_file, legacy_file=legacy_file, system_file=system_file
+        )
+        ok, err = autostart.set_autostart_enabled(
+            True, user_file=user_file, legacy_file=legacy_file, system_file=system_file
+        )
+        assert ok and not err and user_file.is_file()
+        assert "src/main.py" in user_file.read_text(encoding="utf-8") or "/usr/bin/maneki-neko" in user_file.read_text(encoding="utf-8")
+        assert autostart.is_autostart_enabled(
+            user_file=user_file, legacy_file=legacy_file, system_file=system_file
+        )
+        ok, err = autostart.set_autostart_enabled(
+            False, user_file=user_file, legacy_file=legacy_file, system_file=system_file
+        )
+        assert ok and not err and not user_file.exists()
+
+        # Case 2: System /etc/xdg/autostart installed -> disable writes Hidden=true override
+        system_file.parent.mkdir(parents=True, exist_ok=True)
+        system_file.write_text("[Desktop Entry]\nType=Application\nName=StratOS Welcome\n", encoding="utf-8")
+        assert autostart.is_autostart_enabled(
+            user_file=user_file, legacy_file=legacy_file, system_file=system_file
+        )
+        ok, err = autostart.set_autostart_enabled(
+            False, user_file=user_file, legacy_file=legacy_file, system_file=system_file
+        )
+        assert ok and not err and user_file.is_file()
+        assert "Hidden=true" in user_file.read_text(encoding="utf-8")
+        assert not autostart.is_autostart_enabled(
+            user_file=user_file, legacy_file=legacy_file, system_file=system_file
+        )
+        # Re-enabling removes the user Hidden=true override cleanly
+        ok, err = autostart.set_autostart_enabled(
+            True, user_file=user_file, legacy_file=legacy_file, system_file=system_file
+        )
+        assert ok and not err and not user_file.exists()
+        assert autostart.is_autostart_enabled(
+            user_file=user_file, legacy_file=legacy_file, system_file=system_file
+        )
+    print("  Verified FreeDesktop user & /etc/xdg/autostart Hidden=true override logic [OK]")
 
 
 def test_pyqt6_and_theme_manager() -> None:

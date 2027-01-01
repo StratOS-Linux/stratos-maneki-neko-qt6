@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=StratOS Welcome
+GenericName=StratOS Companion & Software Installer
+Comment=Welcome, System Setup & Curated Software Companion for StratOS Linux
+Exec=/usr/bin/maneki-neko
+Icon=maneki-neko
+Terminal=false
+Categories=System;
+Keywords=stratos;welcome;maneki;neko;installer;bedrock;strata;software;
+StartupNotify=true
+StartupWMClass=maneki-neko
