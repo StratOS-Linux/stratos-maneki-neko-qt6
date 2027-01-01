@@ -510,3 +510,77 @@ optdepends=(
 
 *(Note: `detect_preferred_terminal()` also checks `kgx`, `wezterm`, `xfce4-terminal`, and `konsole` before falling back to `xterm`.)*
 
+
+
+---
+
+## 9. Responsive UI Architecture & Resolution-Aware Launch Geometry *(Implemented)*
+
+> **Goal:** Eliminate all UI element overlaps/clipping down to minimum window sizes (`680×500` GNOME, `640×480` WM), keep full-screen/maximized layouts readable via a centered max-width content clamp (`AdwClamp` pattern), and launch at an ergonomic, non-intrusive size across `1280×800` VMs, laptops, standard desktops, and HiDPI displays — while keeping the window freely resizable by the user.
+
+### 9.1 Breakpoint System & Reusable Responsive Primitives
+- **`ResponsiveState` (`src/ui/responsive.py`):**
+  - **Width tiers:** `compact` (`< 780px`), `medium` (`780–919px`), `expanded` (`≥ 920px`).
+  - **Height tiers:** `short` (`< 580px`), `regular` (`≥ 580px`).
+  - Dynamically adjusts page gutters (`54 / 64 / 78px` GNOME; `16 / 24 / 32px` WM), floating `<` / `>` carousel nav button diameters (`34 / 36 / 40px`) and insets (`10 / 14 / 22px`), vertical margins, and `OverviewPage` reflow (`LeftToRight` at `≥ 860px`, `TopToBottom` with preview card on top below `860px`).
+- **`FlowLayout` (`src/ui/components/flow_layout.py`):** Wrapping `QLayout` with `hasHeightForWidth()` and optional centered row alignment — powers `PackagesPage` category filter pills (1 row when wide, 2 crisp rows when narrow) and `GnomeTourSlide` Slide 0 quick-action links.
+- **`ContentClamp` (`src/ui/responsive.py`):** Libadwaita `AdwClamp` equivalent capping centered reading width to `980px` (GNOME) / `1040px` (WM) when maximized or full-screen tiled, while keeping scrollbars pinned to the window's outer edge.
+- **`ResponsivePixmapLabel` & `ElidingLabel` (`src/ui/responsive.py`):** Aspect-ratio-preserving HiDPI artwork scaling for `GnomeTourSlide` and `OverviewPage`, plus right-eliding labels for `FooterBar` keybind hints and console status so text never overlaps sibling buttons.
+- **Component Hardening:**
+  - `HeaderStepButton` implements `minimumSizeHint()` with bold font metrics and `Fixed` size policy so category/step pills never crush.
+  - `PackagesPage` top filter bar uses 3 semantic rows (Title + Flatpak scope toggle; Expanding search bar + Reset/Clear; `FlowLayout` category pills).
+  - `AdwActionRow` supports 2-row compact control stacking; `DefaultAppRow` uses `NoWheelComboBox` with content-aware inline width (`~50%` card width up to `380px`), custom `QStylePainter` `ElideRight` rendering, auto-widened popups, and full-width row-2 stacking below `560px`.
+  - `CreditsDialog` sizes proportionally relative to `MainWindow` clamped to screen bounds.
+
+### 9.2 Resolution-Aware Launch Sizing ("Proportional Clamped Viewport") & Wayland/X11 Placement
+Implemented in `src/core/window_geometry.py` and wired into `src/main.py` & `src/ui/main_window.py`:
+- Queries `QScreen.availableGeometry()` (logical DIPs — excludes panels/Waybar and handles HiDPI scaling automatically) and sizes to **`64%` width × `72%` height**, clamped to edition bounds (`680×500 .. 980×660` GNOME; `640×480 .. 1040×700` WM) with an aspect-ratio guardrail `[1.30, 1.55]`:
+  - **`1024×768` (Tiny VM):** `~680×523` (GNOME) / `~655×503` (WM)
+  - **`1280×800` (Default StratOS VM):** **`~819×553`** (~44% of total screen area; avoids GNOME Mutter's ~80% auto-maximize threshold)
+  - **`1366×768` (Laptop):** `~821×530`
+  - **`1920×1080` / `2560×1440` / `4K @ 200%` / Ultrawide:** caps cleanly at **`980×660`** (GNOME) / **`1040×700`** (WM)
+- **User-First Window Freedom:** Never calls `setFixedSize()`; users can resize, toggle floating ↔ tiled, or maximize freely.
+- **Wayland & X11 Placement:**
+  - `src/main.py` sets `app.setDesktopFileName("maneki-neko")` (deterministic Wayland `app_id`) and supports `--simulate-screen WxH` for testing VM launch geometry on larger monitors.
+  - Pre-show `resize(w, h)` sends the exact initial `xdg_toplevel` size to Wayland compositors; one-shot `center_window_on_screen()` centers on X11/XWayland in `showEvent()`.
+  - Recommended size-agnostic floating + center rules for StratOS default WM dotfiles:
+    - **Hyprland:** `windowrulev2 = float, class:^(maneki-neko)$` + `windowrulev2 = center, class:^(maneki-neko)$`
+    - **SwayFX:** `for_window [app_id="maneki-neko"] floating enable, move position center`
+    - **Niri:** `window-rule { match app-id="^maneki-neko$"; open-floating true; }`
+
+---
+
+## 10. Detachable Right-Side Console & Non-Modal Progress Dialog *(Implemented)*
+
+> **Goal:** Replace the bottom-mounted `TerminalDrawer` with a **right-side dockable installation console** that detaches into a **non-modal floating `QDialog`** (and re-docks back into the side pane) without interrupting running `TaskRunner` queues or losing log output — inheriting 100% of `ThemeManager`'s active `QPalette`, QSS styling, and typography.
+
+### 10.1 Single-Widget Reparenting Architecture
+Avoids `QDockWidget` Wayland drag/styling artifacts by reparenting one stateful `ConsolePanel` widget seamlessly between two hosts:
+
+```mermaid
+flowchart TD
+    TR["TaskRunner\n(QProcess signals)"] --> CP["ConsolePanel (src/ui/components/terminal_drawer.py)\n• Backward-compatible alias: TerminalDrawer = ConsolePanel\n• Vertical layout: Header (Detach/Dock, Close) + Status/Progress + TerminalLogView + Clear/Cancel\n• Zero log loss across detach/re-dock"]
+
+    CP <-->|"dock_console()"| SD["ConsoleSideDock\nRight pane of MainWindow QSplitter#MainContentSplitter\n(resizable 260–520px, hidden when idle/detached)"]
+    CP <-->|"detach_console()"| CD["ConsoleDialog (src/ui/dialogs/console_dialog.py)\n• Non-modal child QDialog (auto-floats on Wayland)\n• Inherits QApplication palette, QSS & font\n• Re-polishes live on ThemeManager themeChanged / fontChanged"]
+
+    TM["ThemeManager"] -.->|"Live palette + QSS + font"| SD & CD & CP
+```
+
+### 10.2 Layout, Controls, Styling & Responsive Behavior
+- **Adaptive Dock vs. Auto-Detach:**
+  - Starting a task or toggling the console (`Ctrl+J` or `HeaderBar` pill / hamburger menu) opens **docked on the right** when `MainWindow.width() >= 900px`, and **auto-detaches into `ConsoleDialog`** when `< 900px` (e.g., `1280×800` VM at `~819×553`).
+  - Shrinking a docked window below `760px` automatically detaches the console so the main pane is never cramped.
+- **Split Window-Level vs. Content-Pane-Level `ResponsiveState`:**
+  - `MainWindow` dispatches full window size to `HeaderBar`/`FooterBar`, and dispatches the **left `QSplitter` pane width** to pages whenever the window resizes, the console docks/undocks, or the splitter handle is dragged — guaranteeing zero UI overlaps while the console is docked.
+- **Safe Close & Live Status Pill:**
+  - Closing `ConsoleDialog` (`×` or `Esc`) or clicking `Close` hides the console without cancelling running tasks or destroying `ConsolePanel`.
+  - `HeaderBar` displays a clickable live status pill (`Console (2/3)` / `Console (Done)`) whenever tasks run or logs exist so users can reopen the console in one click.
+- **Scoped Keyboard Navigation (`src/ui/navigation_filter.py`):**
+  - `Ctrl+T` (cycle theme) and `Ctrl+J` (toggle console) work globally across `MainWindow` and `ConsoleDialog`.
+  - Page/row keys (`WASD`, arrows, `Space`, `Enter`, `Esc`) are scoped to `MainWindow` so pressing `Esc` in `ConsoleDialog` hides the dialog without navigating `MainWindow` backwards.
+- **Cohesive Styling (`layout_gnome.qss` & `layout_wm.qss`):**
+  - Added palette-only QSS rules for `QDialog#ConsoleDialog`, `QFrame#ConsoleSideDock`, `QFrame#ConsolePanel`, `QSplitter#MainContentSplitter::handle`, `QProgressBar#ConsoleProgressBar`, and `QPushButton#ConsoleToolButton`.
+- **Automated Verification Suites:**
+  - `test_env/test_responsive_layout.py` — launch geometry matrix, `FlowLayout`, `ContentClamp`, and programmatic zero-overlap / zero-pill-crush / zero-horizontal-overflow audit across `640×480` through `1920×1080` in GNOME & Hyprland editions.
+  - `test_env/test_console_detach.py` — live `QProcess` streaming across `docked → detached → safe-close → HeaderBar reopen → re-dock`, `1280×800` VM auto-detach, narrow-window auto-undock, live `ConsoleDialog` theme inheritance, and `Ctrl+J` / `Esc` scoping.

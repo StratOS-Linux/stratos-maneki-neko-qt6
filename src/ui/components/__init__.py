@@ -18,7 +18,7 @@ from src.ui.components.header_bar import (
     HeaderStepButton,
     RescueBanner,
 )
-from src.ui.components.terminal_drawer import TerminalDrawer
+from src.ui.components.terminal_drawer import ConsolePanel, TerminalDrawer
 from src.ui.components.toggle_switch import ToggleSwitch
 
 __all__ = [
@@ -27,6 +27,7 @@ __all__ = [
     "AdwPreferencesGroup",
     "CarouselIndicatorDots",
     "CarouselNavButton",
+    "ConsolePanel",
     "DefaultAppRow",
     "FlowLayout",
     "HamburgerMenuButton",

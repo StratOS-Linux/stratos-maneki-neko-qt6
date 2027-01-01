@@ -1,4 +1,10 @@
-"""Collapsible embedded terminal output drawer for StratOS Maneki Neko."""
+"""Detachable vertical installation console panel for StratOS Maneki Neko.
+
+`ConsolePanel` (aliased as `TerminalDrawer` for backward compatibility) is a single
+stateful widget that displays live `TaskRunner` progress and monospace output. It can
+be reparented seamlessly between `MainWindow`'s right-side dock and a non-modal
+`ConsoleDialog` without interrupting active tasks or losing log lines.
+"""
 
 from __future__ import annotations
 
@@ -8,8 +14,13 @@ from src.core.runner import TaskRunner
 from src.ui.responsive import ElidingLabel, ResponsiveState
 
 
-class TerminalDrawer(QtWidgets.QFrame):
-    """Bottom drawer displaying live QProcess output, progress bar, and cancel/hide controls."""
+class ConsolePanel(QtWidgets.QFrame):
+    """Vertical-first live console displaying TaskRunner status, progress, and logs."""
+
+    detachRequested = QtCore.pyqtSignal()
+    dockRequested = QtCore.pyqtSignal()
+    closeRequested = QtCore.pyqtSignal()
+    statusSummaryChanged = QtCore.pyqtSignal(str, bool)  # (summary_text, is_running)
 
     def __init__(
         self,
@@ -17,75 +28,132 @@ class TerminalDrawer(QtWidgets.QFrame):
         parent: QtWidgets.QWidget | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setObjectName("AdwActionRow")
+        self.setObjectName("ConsolePanel")
         self.runner = runner
         self._logs_expanded: bool = True
+        self._is_detached: bool = False
+        self._vertical_fill_mode: bool = False
+        self._is_running: bool = False
+        self._has_output: bool = False
+        self._compact_labels: bool = False
 
         layout = QtWidgets.QVBoxLayout(self)
-        layout.setContentsMargins(14, 10, 14, 10)
-        layout.setSpacing(8)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(10)
         self._root_layout = layout
 
-        # Top control row: Status label + Progress bar + Toggle Logs + Cancel + Close
-        header_row = QtWidgets.QHBoxLayout()
-        header_row.setContentsMargins(0, 0, 0, 0)
-        header_row.setSpacing(10)
-        self._header_row = header_row
+        # Row 1: Console Title + Detach/Dock + Close
+        top_bar = QtWidgets.QHBoxLayout()
+        top_bar.setContentsMargins(0, 0, 0, 0)
+        top_bar.setSpacing(8)
+        self._top_bar = top_bar
+
+        self.title_label = QtWidgets.QLabel("Installation Console", self)
+        self.title_label.setObjectName("GroupTitle")
+        self.title_label.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Expanding,
+            QtWidgets.QSizePolicy.Policy.Fixed,
+        )
+        top_bar.addWidget(self.title_label, stretch=1)
+
+        self.detach_btn = QtWidgets.QPushButton("Detach ↗", self)
+        self.detach_btn.setObjectName("ConsoleToolButton")
+        self.detach_btn.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self.detach_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.detach_btn.setToolTip("Detach console into a floating window")
+        self.detach_btn.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Fixed,
+            QtWidgets.QSizePolicy.Policy.Fixed,
+        )
+        self.detach_btn.clicked.connect(self._on_detach_or_dock_clicked)
+        top_bar.addWidget(self.detach_btn)
+
+        self.close_btn = QtWidgets.QPushButton("Close", self)
+        self.close_btn.setObjectName("ConsoleToolButton")
+        self.close_btn.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self.close_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.close_btn.setToolTip("Hide console (running tasks continue in the background)")
+        self.close_btn.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Fixed,
+            QtWidgets.QSizePolicy.Policy.Fixed,
+        )
+        self.close_btn.clicked.connect(self._on_close_clicked)
+        top_bar.addWidget(self.close_btn)
+
+        layout.addLayout(top_bar)
+
+        # Row 2: Live Task Status + Styled Progress Bar
+        status_row = QtWidgets.QHBoxLayout()
+        status_row.setContentsMargins(0, 0, 0, 0)
+        status_row.setSpacing(10)
+        self._header_row = status_row
 
         self.status_label = ElidingLabel("Ready", self)
         self.status_label.setObjectName("RowTitle")
-        header_row.addWidget(self.status_label, stretch=1)
+        status_row.addWidget(self.status_label, stretch=1)
 
         self.progress_bar = QtWidgets.QProgressBar(self)
-        self.progress_bar.setMinimumWidth(88)
-        self.progress_bar.setMaximumWidth(180)
+        self.progress_bar.setObjectName("ConsoleProgressBar")
+        self.progress_bar.setTextVisible(False)
+        self.progress_bar.setMinimumWidth(90)
+        self.progress_bar.setMaximumWidth(150)
         self.progress_bar.setSizePolicy(
             QtWidgets.QSizePolicy.Policy.Preferred,
             QtWidgets.QSizePolicy.Policy.Fixed,
         )
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
-        header_row.addWidget(self.progress_bar)
+        status_row.addWidget(self.progress_bar)
 
-        self.toggle_logs_btn = QtWidgets.QPushButton("Hide Logs", self)
-        self.toggle_logs_btn.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
-        self.toggle_logs_btn.setSizePolicy(
-            QtWidgets.QSizePolicy.Policy.Fixed,
-            QtWidgets.QSizePolicy.Policy.Fixed,
-        )
-        self.toggle_logs_btn.clicked.connect(self._toggle_logs_visibility)
-        header_row.addWidget(self.toggle_logs_btn)
+        layout.addLayout(status_row)
 
-        self.cancel_btn = QtWidgets.QPushButton("Cancel", self)
-        self.cancel_btn.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
-        self.cancel_btn.setSizePolicy(
-            QtWidgets.QSizePolicy.Policy.Fixed,
-            QtWidgets.QSizePolicy.Policy.Fixed,
-        )
-        self.cancel_btn.clicked.connect(self.runner.cancel)
-        header_row.addWidget(self.cancel_btn)
-
-        self.close_btn = QtWidgets.QPushButton("Close", self)
-        self.close_btn.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
-        self.close_btn.setSizePolicy(
-            QtWidgets.QSizePolicy.Policy.Fixed,
-            QtWidgets.QSizePolicy.Policy.Fixed,
-        )
-        self.close_btn.clicked.connect(self.hide)
-        self.close_btn.setEnabled(False)
-        header_row.addWidget(self.close_btn)
-
-        layout.addLayout(header_row)
-
-        # Monospace log output view (height adapts proportionally to window height)
+        # Row 3: Monospace Log Output View
         self.log_view = QtWidgets.QPlainTextEdit(self)
         self.log_view.setObjectName("TerminalLogView")
         self.log_view.setReadOnly(True)
         self.log_view.setFixedHeight(150)
         self.log_view.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
-        layout.addWidget(self.log_view)
+        layout.addWidget(self.log_view, stretch=1)
 
-        self._compact_labels: bool = False
+        # Row 4: Action Footer (Clear + Cancel)
+        footer_row = QtWidgets.QHBoxLayout()
+        footer_row.setContentsMargins(0, 0, 0, 0)
+        footer_row.setSpacing(8)
+        self._footer_row = footer_row
+
+        self.clear_btn = QtWidgets.QPushButton("Clear", self)
+        self.clear_btn.setObjectName("ConsoleToolButton")
+        self.clear_btn.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self.clear_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.clear_btn.setToolTip("Clear console output")
+        self.clear_btn.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Fixed,
+            QtWidgets.QSizePolicy.Policy.Fixed,
+        )
+        self.clear_btn.clicked.connect(self.clear_logs)
+        footer_row.addWidget(self.clear_btn)
+
+        # Hidden backward-compatibility toggle button (kept for older callers/tests)
+        self.toggle_logs_btn = QtWidgets.QPushButton("Hide Logs", self)
+        self.toggle_logs_btn.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self.toggle_logs_btn.clicked.connect(self._toggle_logs_visibility)
+        self.toggle_logs_btn.hide()
+
+        footer_row.addStretch(1)
+
+        self.cancel_btn = QtWidgets.QPushButton("Cancel", self)
+        self.cancel_btn.setObjectName("ConsoleToolButton")
+        self.cancel_btn.setFocusPolicy(QtCore.Qt.FocusPolicy.NoFocus)
+        self.cancel_btn.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
+        self.cancel_btn.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Fixed,
+            QtWidgets.QSizePolicy.Policy.Fixed,
+        )
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.clicked.connect(self.runner.cancel)
+        footer_row.addWidget(self.cancel_btn)
+
+        layout.addLayout(footer_row)
 
         # Connect TaskRunner signals
         self.runner.queueStarted.connect(self._on_queue_started)
@@ -96,16 +164,98 @@ class TerminalDrawer(QtWidgets.QFrame):
 
         self.hide()
 
+    @property
+    def is_detached(self) -> bool:
+        return self._is_detached
+
+    @property
+    def is_running(self) -> bool:
+        return self._is_running
+
+    @property
+    def has_output(self) -> bool:
+        return self._has_output or bool(self.log_view.toPlainText().strip())
+
+    def set_detached_mode(self, detached: bool) -> None:
+        """Toggle header button between 'Detach ↗' (docked) and 'Dock ↙' (detached dialog)."""
+        self._is_detached = detached
+        if detached:
+            self.detach_btn.setText("Dock ↙")
+            self.detach_btn.setToolTip("Dock console back into the side panel")
+            self.title_label.setText("Installation Console")
+        else:
+            self.detach_btn.setText("Detach ↗")
+            self.detach_btn.setToolTip("Detach console into a floating window")
+            self.title_label.setText("Console")
+
+    def set_dock_enabled(self, enabled: bool, reason: str = "") -> None:
+        """Enable or disable the Dock action when the parent window is too narrow."""
+        if not self._is_detached:
+            self.detach_btn.setEnabled(True)
+            return
+        self.detach_btn.setEnabled(enabled)
+        if enabled:
+            self.detach_btn.setToolTip("Dock console back into the side panel")
+        elif reason:
+            self.detach_btn.setToolTip(reason)
+
+    def set_vertical_fill_mode(self, fill: bool) -> None:
+        """Allow `log_view` to expand vertically inside a side dock or detached dialog."""
+        self._vertical_fill_mode = fill
+        if fill:
+            self.log_view.setMinimumHeight(140)
+            self.log_view.setMaximumHeight(16777215)
+            self.log_view.setSizePolicy(
+                QtWidgets.QSizePolicy.Policy.Expanding,
+                QtWidgets.QSizePolicy.Policy.Expanding,
+            )
+        else:
+            self.log_view.setSizePolicy(
+                QtWidgets.QSizePolicy.Policy.Expanding,
+                QtWidgets.QSizePolicy.Policy.Fixed,
+            )
+
     def set_responsive_state(self, state: ResponsiveState) -> None:
-        """Scale TerminalDrawer log height, bar width, and padding proportionally."""
-        self.log_view.setFixedHeight(state.terminal_log_height)
+        """Scale padding and (when not in vertical-fill mode) proportional log height."""
+        if not self._vertical_fill_mode:
+            self.log_view.setFixedHeight(state.terminal_log_height)
         pad_x = 10 if state.is_compact else 14
-        pad_y = 8 if state.is_short else 10
+        pad_y = 8 if state.is_short else 12
         self._root_layout.setContentsMargins(pad_x, pad_y, pad_x, pad_y)
         self._header_row.setSpacing(6 if state.is_compact else 10)
-        self.progress_bar.setMaximumWidth(120 if state.is_compact else 180)
+        self.progress_bar.setMaximumWidth(115 if state.is_compact else 150)
         self._compact_labels = state.is_compact
         self._sync_toggle_logs_label()
+
+    def repolish_theme(self) -> None:
+        """Re-polish panel and child controls after a live ThemeManager palette/font change."""
+        style = self.style()
+        if style is not None:
+            for widget in (
+                self,
+                self.title_label,
+                self.status_label,
+                self.progress_bar,
+                self.log_view,
+                self.detach_btn,
+                self.clear_btn,
+                self.cancel_btn,
+                self.close_btn,
+            ):
+                style.unpolish(widget)
+                style.polish(widget)
+                widget.update()
+
+    def _on_detach_or_dock_clicked(self) -> None:
+        if self._is_detached:
+            self.dockRequested.emit()
+        else:
+            self.detachRequested.emit()
+
+    def _on_close_clicked(self) -> None:
+        self.closeRequested.emit()
+        if not self._is_detached:
+            self.hide()
 
     def _sync_toggle_logs_label(self) -> None:
         if self._compact_labels:
@@ -122,20 +272,30 @@ class TerminalDrawer(QtWidgets.QFrame):
 
     def clear_logs(self) -> None:
         self.log_view.clear()
+        if not self._is_running:
+            self._has_output = False
+            self.status_label.setText("Ready")
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(0)
+            self.statusSummaryChanged.emit("", False)
 
     def _on_queue_started(self, total: int) -> None:
+        self._is_running = True
+        self._has_output = True
         self.show()
         self.cancel_btn.setEnabled(True)
-        self.close_btn.setEnabled(False)
         self.progress_bar.setRange(0, max(1, total))
         self.progress_bar.setValue(0)
         self.status_label.setText(f"Running {total} task(s)...")
+        self.statusSummaryChanged.emit(f"Console (0/{total})", True)
 
     def _on_task_started(self, idx: int, total: int, title: str) -> None:
         self.status_label.setText(f"[{idx}/{total}] {title}")
         self.progress_bar.setValue(idx - 1)
+        self.statusSummaryChanged.emit(f"Console ({idx}/{total})", True)
 
     def _on_output_received(self, text: str) -> None:
+        self._has_output = True
         cursor = self.log_view.textCursor()
         cursor.movePosition(QtGui.QTextCursor.MoveOperation.End)
         cursor.insertText(text)
@@ -146,12 +306,17 @@ class TerminalDrawer(QtWidgets.QFrame):
         self.progress_bar.setValue(idx)
 
     def _on_queue_completed(self, all_succeeded: bool, failed_count: int) -> None:
+        self._is_running = False
         self.cancel_btn.setEnabled(False)
-        self.close_btn.setEnabled(True)
         if all_succeeded:
             self.status_label.setText("All tasks completed successfully.")
+            self.statusSummaryChanged.emit("Console (Done)", False)
         else:
             self.status_label.setText(
                 f"Completed with {failed_count} failed/cancelled task(s)."
             )
+            self.statusSummaryChanged.emit("Console (Errors)", False)
 
+
+# Backward-compatible alias for existing imports and tests
+TerminalDrawer = ConsolePanel

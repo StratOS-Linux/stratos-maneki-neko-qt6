@@ -15,6 +15,7 @@ class NavigationFilter(QtCore.QObject):
     navigateRight = QtCore.pyqtSignal()
     primaryActionRequested = QtCore.pyqtSignal()
     backActionRequested = QtCore.pyqtSignal()
+    consoleToggleRequested = QtCore.pyqtSignal()
 
     def __init__(
         self,
@@ -114,7 +115,7 @@ class NavigationFilter(QtCore.QObject):
         key = key_event.key()
         mods = key_event.modifiers()
 
-        # Global shortcut: Ctrl+T cycles through themes
+        # Global shortcut: Ctrl+T cycles through themes (works across MainWindow & dialogs)
         if (
             key == QtCore.Qt.Key.Key_T
             and mods & QtCore.Qt.KeyboardModifier.ControlModifier
@@ -122,6 +123,20 @@ class NavigationFilter(QtCore.QObject):
             if self.theme_manager is not None:
                 self.theme_manager.cycle_theme()
                 return True
+
+        # Global shortcut: Ctrl+J toggles the Installation Console
+        if (
+            key == QtCore.Qt.Key.Key_J
+            and mods & QtCore.Qt.KeyboardModifier.ControlModifier
+        ):
+            self.consoleToggleRequested.emit()
+            return True
+
+        # Only intercept page/row navigation keys when MainWindow itself is active
+        # (so Escape/WASD/Enter inside ConsoleDialog or CreditsDialog behave naturally)
+        active_win = QtWidgets.QApplication.activeWindow()
+        if active_win is not None and active_win is not self.window:
+            return False
 
         # Do not intercept navigation keys while typing in text fields or combo popups
         if self._is_text_input_focused():

@@ -282,6 +282,7 @@ class HeaderBar(QtWidgets.QFrame):
     stepClicked = QtCore.pyqtSignal(int)
     autostartToggled = QtCore.pyqtSignal(bool)
     creditsRequested = QtCore.pyqtSignal()
+    consoleToggleRequested = QtCore.pyqtSignal()
 
     def __init__(
         self,
@@ -297,6 +298,7 @@ class HeaderBar(QtWidgets.QFrame):
         self._active_step: int = 0
         self._step_count: int = len(steps)
         self._syncing_menu: bool = False
+        self._console_running: bool = False
 
         is_gnome = self.theme_manager.env_info.ui_mode == "gnome"
         self._is_gnome = is_gnome
@@ -355,6 +357,14 @@ class HeaderBar(QtWidgets.QFrame):
             layout.addWidget(steps_container)
 
         layout.addStretch(1)
+
+        # Optional live Console status pill (visible while tasks run or console has output)
+        self.console_pill = HeaderStepButton("Console", self, compact=True)
+        self.console_pill.setObjectName("ConsoleStatusPill")
+        self.console_pill.setToolTip("Show or hide the Installation Console (Ctrl+J)")
+        self.console_pill.clicked.connect(self._on_console_pill_clicked)
+        self.console_pill.hide()
+        layout.addWidget(self.console_pill)
 
         # Right: Hamburger Menu Button (☰)
         self.hamburger_btn = HamburgerMenuButton(self)
@@ -426,12 +436,38 @@ class HeaderBar(QtWidgets.QFrame):
 
         self.menu.addSeparator()
 
-        # 3. Launch at Startup Toggle Action
+        # 3. Installation Console Toggle Action (Ctrl+J)
+        self.console_action = QtGui.QAction("Installation Console (Ctrl+J)", self.menu)
+        self.console_action.triggered.connect(self.consoleToggleRequested.emit)
+        self.menu.addAction(self.console_action)
+
+        # 4. Launch at Startup Toggle Action
         self.autostart_action = QtGui.QAction("Launch at Startup", self.menu)
         self.autostart_action.setCheckable(True)
         self.autostart_action.setChecked(is_autostart_enabled())
         self.autostart_action.toggled.connect(self._on_autostart_action_toggled)
         self.menu.addAction(self.autostart_action)
+
+    def _on_console_pill_clicked(self) -> None:
+        # Keep check state purely reflective of running status rather than click toggling
+        self.console_pill.setChecked(self._console_running)
+        self.consoleToggleRequested.emit()
+
+    def set_console_status(
+        self,
+        label: str = "",
+        *,
+        running: bool = False,
+        visible: bool = False,
+    ) -> None:
+        """Update the live HeaderBar console status pill."""
+        self._console_running = running
+        if label:
+            self.console_pill.setText(label)
+        self.console_pill.setChecked(running)
+        self.console_pill.setVisible(visible)
+        self.console_pill.updateGeometry()
+        self.console_pill.update()
 
     def _on_step_button_clicked(self, index: int) -> None:
         self.set_active_step(index)
@@ -505,4 +541,5 @@ class HeaderBar(QtWidgets.QFrame):
             btn.update()
         if self.indicator_dots is not None:
             self.indicator_dots.update()
+        self.console_pill.update()
         self.hamburger_btn.update()

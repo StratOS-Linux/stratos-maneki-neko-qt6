@@ -387,20 +387,31 @@ def test_mainwindow_responsive_audit(app: QtWidgets.QApplication) -> None:
                     _assert_no_pill_crush(s0, f"{ctx}/slide0_pills")
                     assert s0.body_label.width() <= 560
 
-            # Also verify TerminalDrawer opened at smallest size has no header overlap
+            # Verify Console opens detached on compact sizes (<=680px) and docked on wide sizes (>=960px)
             if w <= 680:
-                win._drawer_clamp.show()
-                win.terminal_drawer.show()
-                QTest.qWait(20)
-                td = win.terminal_drawer
+                win.show_console()
+                QTest.qWait(25)
+                assert win.console_mode == "detached", f"[{ctx_base}] Expected detached console on narrow window"
+                assert win.console_dialog.isVisible()
+                cp = win.console_panel
                 _assert_no_overlap(
-                    [td.status_label, td.progress_bar, td.toggle_logs_btn, td.cancel_btn, td.close_btn],
-                    td,
-                    f"{ctx_base}/terminal_drawer",
+                    [cp.title_label, cp.detach_btn, cp.close_btn, cp.status_label, cp.progress_bar, cp.clear_btn, cp.cancel_btn],
+                    cp,
+                    f"{ctx_base}/console_detached",
                 )
-                assert td.log_view.height() <= 130
-                td.hide()
-                win._drawer_clamp.hide()
+                win.hide_console()
+            elif w >= 960:
+                win.show_console(prefer_mode="docked")
+                QTest.qWait(25)
+                assert win.console_mode == "docked", f"[{ctx_base}] Expected docked side console on wide window"
+                assert win.console_side_dock.isVisible()
+                cp = win.console_panel
+                _assert_no_overlap(
+                    [cp.title_label, cp.detach_btn, cp.close_btn, cp.status_label, cp.progress_bar, cp.clear_btn, cp.cancel_btn],
+                    cp,
+                    f"{ctx_base}/console_docked",
+                )
+                win.hide_console()
 
         win.close()
         win.deleteLater()

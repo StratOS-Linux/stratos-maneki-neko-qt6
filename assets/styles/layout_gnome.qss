@@ -263,3 +263,49 @@ QPlainTextEdit#TerminalLogView {
     padding: 8px;
 }
 
+/* Detachable Side Console & Non-Modal ConsoleDialog */
+QDialog#ConsoleDialog {
+    background-color: palette(window);
+    color: palette(window-text);
+}
+
+QFrame#ConsoleSideDock {
+    background-color: palette(base);
+    border-left: 1px solid palette(mid);
+}
+
+QFrame#ConsolePanel {
+    background-color: transparent;
+    border: none;
+}
+
+QSplitter#MainContentSplitter::handle {
+    background-color: palette(mid);
+    width: 2px;
+}
+
+QSplitter#MainContentSplitter::handle:hover {
+    background-color: palette(highlight);
+}
+
+QProgressBar#ConsoleProgressBar {
+    background-color: palette(window);
+    border: 1px solid palette(mid);
+    border-radius: 6px;
+    min-height: 12px;
+    max-height: 12px;
+    text-align: center;
+    color: palette(text);
+}
+
+QProgressBar#ConsoleProgressBar::chunk {
+    background-color: palette(highlight);
+    border-radius: 5px;
+}
+
+QPushButton#ConsoleToolButton {
+    padding: 4px 10px;
+    border-radius: 7px;
+    font-weight: bold;
+}
+
