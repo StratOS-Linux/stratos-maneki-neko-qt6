@@ -838,7 +838,7 @@ flowchart LR
 
 ---
 
-## 13. Arch Linux Packaging (`/opt/maneki-neko`), Desktop Registration, GitHub Actions CI & StratOS ISO Submodule Plan *(Pending Review)*
+## 13. Arch Linux Packaging (`/opt/maneki-neko`), Desktop Registration, GitHub Actions CI & StratOS ISO Submodule Plan *(Implemented)*
 
 > **Goal:** Package **StratOS Maneki Neko (PyQt6)** as a clean, lint-passing Arch Linux package (`stratos-maneki-neko`) installed to **`/opt/maneki-neko`** with full desktop registration (`.desktop`, hicolor icons, `/usr/bin/maneki-neko` launcher, Polkit `auth_admin_keep` policy, XDG autostart), automated **GitHub Actions** `.pkg.tar.zst` builds & releases, and seamless integration as a **Git submodule** inside the StratOS `archiso` build repository.
 
@@ -899,7 +899,7 @@ packaging/
   Exec=/usr/bin/maneki-neko
   Icon=maneki-neko
   Terminal=false
-  Categories=System;Settings;Utility;
+  Categories=System;
   Keywords=stratos;welcome;maneki;neko;installer;bedrock;strata;software;
   StartupNotify=true
   StartupWMClass=maneki-neko

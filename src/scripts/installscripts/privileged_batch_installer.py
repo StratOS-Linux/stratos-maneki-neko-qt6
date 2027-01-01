@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3
 """Single-pkexec privileged batch installer for StratOS Maneki Neko.
 
 Consolidates all privileged software installation tasks (Pacman, system-wide Flatpak,
