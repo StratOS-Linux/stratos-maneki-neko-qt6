@@ -683,3 +683,154 @@ Because `~/.cache` persists across reboots (unlike RAM-backed `/tmp`), interrupt
 
 ### 11.6 Complementary Distro-Level Enhancement (Phase 5 `PKGBUILD`)
 When building the Arch/StratOS `PKGBUILD`, optionally ship `/usr/share/polkit-1/actions/org.stratos.manekineko.policy` with `<allow_active>auth_admin_keep</allow_active>` for `/opt/maneki-neko/src/scripts/installscripts/privileged_batch_installer.py` so even separate operations triggered back-to-back (e.g., *System Update* → *Install Software*) reuse the cached 5-minute Polkit authorization.
+
+
+---
+
+## 12. Per-App Progress Tracking & Animated Loop Progress Plan *(Pending Review)*
+
+> **Problem:** Because all privileged installs (`pacman`, `--system` Flatpak, and `aur`) now run inside a single consolidated `pkexec` batch task (`total = 1`), the console's progress bar sits frozen at `0/1` (`0%`) during the entire download/compile/install lifecycle and only jumps to `100%` at the very end. Long AUR builds (`makepkg`, `git clone`, `ninja`) also lack an active looping motion cue, making the app appear stalled.
+>
+> **Goal:** Give users immediate, trustworthy visual feedback at every moment by combining:
+> 1. A **custom palette-aware `AnimatedProgressBar`** with a **smooth looping indeterminate animation** during active builds/unknown-duration phases and an **active shimmer overlay** on partial determinate progress (`1/3`, `2/3`, ...).
+> 2. A **per-app / per-task live progress checklist** inside `ConsolePanel` showing each app's icon/spinner state (`Queued`, `Downloading…`, `Building…`, `Built`, `Installing…`, `Installed ✓`, `Failed ✗`) in real time.
+> 3. A **lightweight structured telemetry channel (`@@PROGRESS ...`)** from the installer scripts to `TaskRunner`, cleanly stripped from the monospace log view.
+
+---
+
+### 12.1 Target Console UX Layout
+
+```text
+┌────────────────────────────────────────────────────────┐
+│ Installation Console                 [Dock ↙] [Close]  │
+│ Building GSConnect (AUR)…                              │
+│ [━━━━━━━━━━━▒▒▒░░░░░░░░░░░░░░░░░]  1 / 3               │  <- Determinate + looping shimmer!
+│                                                        │
+│ ┌────────────────────────────────────────────────────┐ │
+│ │ ✓  Mozilla Firefox (Pacman)            Installed   │ │  <- Per-app live checklist
+│ │ ◐  GSConnect (AUR)                     Building…   │ │     (animated spinner on active item)
+│ │ ○  ONLYOFFICE Desktop Editors (Flatpak) Queued     │ │
+│ └────────────────────────────────────────────────────┘ │
+│                                                        │
+│ ▾ Output Logs                                          │  <- Collapsible raw monospace logs
+│ ┌────────────────────────────────────────────────────┐ │
+│ │ ==> Building & batch-installing 1 AUR package...   │ │
+│ │ ==> Making package: gnome-shell-extension-gs...    │ │
+│ └────────────────────────────────────────────────────┘ │
+│ [Clear]                                       [Cancel] │
+└────────────────────────────────────────────────────────┘
+```
+
+- **When a single indeterminate task runs** (e.g., *Update System*, *Fetch Ubuntu Stratum*, *Add Flathub*, or a 1-app AUR build): the progress bar runs a **continuous smooth looping sweep animation** until completion, then transitions smoothly to `100%`!
+- **When multiple apps are queued** (e.g., 3 apps across Pacman + AUR + Flatpak):
+  - Each app appears immediately in the **Task Progress List** in `Queued` state as soon as the user clicks **Install Selected**.
+  - As App 1 finishes, the overall bar smoothly animates to `33%` (`1 / 3`) **while continuing a subtle looping shimmer sweep** as long as App 2 is actively building or installing — so the bar **never looks frozen**.
+  - When all apps complete, the animation stops cleanly at `100%`.
+
+---
+
+### 12.2 Structured Progress Telemetry (`@@PROGRESS` Protocol)
+
+```mermaid
+flowchart LR
+    subgraph Scripts["Installer Scripts (Live Subprocess Output)"]
+        PBI["privileged_batch_installer.py\n(monitors pacman, flatpak, yay lines)"]
+        PAC["pacmanPackageInstaller.sh\n(emits per-pkg start/done/fail)"]
+        FP["flatpakPackageInstaller.sh\n(emits per-app start/pct/done/fail)"]
+    end
+
+    subgraph Core["TaskRunner (src/core/runner.py)"]
+        LB["Line-buffered stdout parser\n• Extracts '@@PROGRESS {...}' JSON\n• Strips markers from raw logs\n• Emits appProgressUpdated(dict)"]
+    end
+
+    subgraph UI["ConsolePanel (src/ui/components/terminal_drawer.py)"]
+        BAR["AnimatedProgressBar\n(QPainter loop sweep + determinate fill)"]
+        LIST["TaskProgressList\n(Per-app rows with animated QPainter spinner)"]
+        LOG["TerminalLogView\n(Clean monospace logs, no raw JSON markers)"]
+    end
+
+    Scripts --> LB
+    LB -->|"appProgressUpdated(event)"| BAR & LIST
+    LB -->|"outputReceived(clean_text)"| LOG
+```
+
+#### Non-Negotiable Output & Error Integrity Rule
+- **Never mask or swallow subprocess output into dots (`...`) or asterisks (`***`):** Every underlying tool (`pacman`, `yay`, `makepkg`, `flatpak`, `brl`) MUST stream its **complete, unfiltered stdout and stderr** directly to `ConsolePanel`'s `TerminalLogView` with `set -o pipefail` and exact exit-code propagation (`proc.wait()`).
+- Any line-monitoring wrapper (such as `privileged_batch_installer.py` observing `yay` lines to detect `Making package:` / `Retrieving sources...`) MUST **tee/forward every line verbatim** without filtering or dropping errors, and ONLY inspect lines side-by-side to emit additive `@@PROGRESS` events.
+- Visual motion during long builds/downloads comes strictly from the UI (`AnimatedProgressBar` loop sweep + `StatusSpinner`), never from fake console dots.
+
+#### Event Schema (Single JSON Line Prefixed with `@@PROGRESS `)
+```json
+{"target": "gnome-shell-extension-gsconnect", "source": "aur", "phase": "building", "state": "running", "percent": null, "detail": "Building from AUR..."}
+```
+
+| Field | Values | Meaning |
+| :--- | :--- | :--- |
+| `target` | Package target ID (e.g. `"firefox"`, `"vscodium-bin"`, `"org.onlyoffice.desktopeditors"`) | Matches the pre-seeded app entry in `TaskProgressList` |
+| `source` | `"pacman"`, `"flatpak"`, `"aur"`, `"script"`, `"system"` | Package/task category |
+| `phase` | `"queued"`, `"downloading"`, `"building"`, `"built"`, `"installing"`, `"done"`, `"failed"`, `"skipped"` | Granular stage shown on the right of the app row |
+| `state` | `"queued"`, `"running"`, `"done"`, `"failed"`, `"skipped"` | Drives row icon (`○`, animated spinner `◐`, `✓`, `✗`, `⊘`) and overall completion count |
+| `percent` | `0..100` or `null` | When numeric (e.g., Flatpak download `%`), advances sub-progress; when `null`, activates smooth looping pulse |
+| `detail` | Short human-readable status (e.g., `"Compiling…"`, `"Downloading 48%"`, `"Installed"`) | Displayed on the row and console status header |
+
+#### How Each Installer Emits Per-App Progress
+1. **`pacmanPackageInstaller.sh`:**
+   - Before each `$pkg`: emits `phase="installing", state="running", detail="Installing via Pacman…"`.
+   - After `$pkg`: emits `phase="done", state="done", percent=100, detail="Installed"` (or `state="failed"`).
+2. **`flatpakPackageInstaller.sh`:**
+   - Before each `$pkg`: emits `phase="installing", state="running", detail="Installing via Flatpak…"`.
+   - Optionally inspects percentage tokens (`NN%`) from Flatpak output for live `percent` updates, then emits `state="done"` / `state="failed"`.
+3. **`privileged_batch_installer.py` (for `yay` AUR batches):**
+   - Streams `yay` stdout/stderr line-by-line (while still forwarding every line immediately to `sys.stdout` for `ConsolePanel`'s log view) and detects key `makepkg` / `yay` / `pacman` lifecycle transitions:
+     - `==> Making package: <pkg>` → `phase="building", state="running", detail="Building…"`
+     - `==> Retrieving sources...` → `phase="downloading", state="running", detail="Downloading sources…"`
+     - `==> Starting build()...` / `==> Entering fakeroot environment...` → `phase="building", state="running", detail="Compiling…"` / `"Packaging…"`
+     - `==> Finished making: <pkg>` → `phase="built", state="running", detail="Built — waiting for install"`
+     - `PacmanBridgeServer` invoking `pacman -U ...` → transitions built targets to `phase="installing", state="running", detail="Installing built package…"`
+     - After `yay` succeeds (or partial salvage installs built archives) → marks installed targets `state="done", percent=100, detail="Installed"` and failed targets `state="failed"`.
+4. **Custom User Scripts & Setup Tasks (`StratVIM`, `StratMacs`, `pacman -Syu`, `brl fetch`, `Add Flathub`):**
+   - `TaskCommand` carries an optional `items: list[TaskItemSpec]` metadata list (`display_name`, `target`, `source`).
+   - `TaskRunner` automatically emits synthetic `running` on `taskStarted` and `done`/`failed` on `taskFinished` for any task items that didn't emit explicit `@@PROGRESS` events — so **dry-run mode, custom scripts, and SetupPage actions all get per-item spinners and animated progress automatically**!
+
+---
+
+### 12.3 Custom Palette-Aware UI Components
+
+1. **`AnimatedProgressBar` (`src/ui/components/progress_widgets.py`):**
+   - Custom `QPainter` widget (replaces static `QProgressBar#ConsoleProgressBar`) using strictly `QPalette` roles (`window`, `mid`, `highlight`, `bright-text`) so it inherits every theme (`System qt6ct`, `TokyoNight`, `Gruvbox`) automatically.
+   - **Modes:**
+     - **Idle (`0%`):** Clean empty rounded track (`10px` height).
+     - **Indeterminate Loop (`set_indeterminate(True)`):** Smooth `30 FPS` continuous sweeping pill (`32%` track width) travelling smoothly across the track (`1.3s` cycle) — zero stuttering, crisp rounded corners matching GNOME (`5px`) / WM (`3px`).
+     - **Determinate + Active Pulse (`0% < value < 100%` while running):** Smoothly eases filled width (`OutCubic`) to the current completion fraction AND draws a subtle translucent highlight pulse travelling across the filled segment while active, stopping cleanly at `100%`.
+     - **Pause timer when hidden/idle:** `QTimer` only ticks while actively running and visible (0% idle CPU usage!).
+2. **`TaskProgressRow` & `TaskProgressList` (`src/ui/components/progress_widgets.py`):**
+   - Compact list widget inside `ConsolePanel` (max height `145px` with smooth vertical scroll when > 4 apps are queued; hidden when idle/cleared).
+   - Each `TaskProgressRow` renders:
+     - **Leading `StatusSpinner` (`16×16` `QPainter`):** Smoothly rotating 270° arc in `palette(highlight)` when `state == "running"`; crisp `✓` (`highlight`), `✗` (`#f7768e` / `WindowText`), `○` (`mid`) for `done` / `failed` / `queued`.
+     - **App Name + Source Pill/Tag:** e.g. **`LibreWolf`** `AUR` (elided safely via `ElidingLabel`).
+     - **Right-aligned Phase Label:** e.g. `Building…`, `Downloading 62%`, `Installed`, `Failed`.
+   - Shares a **single** lightweight `QTimer` (30 FPS) across all active spinners & `AnimatedProgressBar` so CPU usage stays negligible even with 10+ apps!
+3. **Collapsible Output Logs Toggle inside `ConsolePanel`:**
+   - Adds a compact header toggle (`▾ Output Logs` / `▸ Output Logs`) right above `TerminalLogView` so users who prefer a clean progress-only view can collapse the raw terminal output while keeping the per-app progress list visible (expanded by default when docked/detached).
+
+---
+
+### 12.4 File-by-File Implementation Roadmap
+
+#### Phase 1 — Telemetry Protocol & `TaskRunner` Line-Buffered Parser
+1. Define `TaskItemSpec` (app display name, target ID, source) on `TaskCommand` in [`src/core/runner.py`](file:///home/aadi/stratos-maneki-neko-qt6/src/core/runner.py).
+2. Add line-buffered `@@PROGRESS ` parsing in `TaskRunner._on_ready_read()`, emitting `appProgressUpdated(dict)` and `itemsQueued(list[TaskItemSpec])` while stripping `@@PROGRESS ` lines from `outputReceived`.
+3. Populate `items` in `TaskRunner.build_package_tasks()` and Setup/Flatpak-repo tasks so `ConsolePanel` knows every queued app's friendly display name immediately on start (and simulate realistic phased progress in `--dry-run` mode too!).
+4. Emit `@@PROGRESS ` markers from [`pacmanPackageInstaller.sh`](file:///home/aadi/stratos-maneki-neko-qt6/src/scripts/installscripts/pacmanPackageInstaller.sh), [`flatpakPackageInstaller.sh`](file:///home/aadi/stratos-maneki-neko-qt6/src/scripts/installscripts/flatpakPackageInstaller.sh), and [`privileged_batch_installer.py`](file:///home/aadi/stratos-maneki-neko-qt6/src/scripts/installscripts/privileged_batch_installer.py) (including live `yay`/`makepkg` phase detection and partial-salvage completion events).
+
+#### Phase 2 — `AnimatedProgressBar`, `TaskProgressList` & `ConsolePanel` Integration
+1. Create `src/ui/components/progress_widgets.py` with `AnimatedProgressBar` (indeterminate loop + determinate active shimmer), `StatusSpinner`, `TaskProgressRow`, and `TaskProgressList`.
+2. Integrate `AnimatedProgressBar`, `TaskProgressList`, and the collapsible `▾ Output Logs` toggle into [`src/ui/components/terminal_drawer.py`](file:///home/aadi/stratos-maneki-neko-qt6/src/ui/components/terminal_drawer.py), keeping backward-compatible `.progress_bar` / `.log_view` attributes and updating `HeaderBar`'s live status pill with per-app progress (e.g., `Installing (1/3)`).
+3. Add minimal palette-only QSS rules in [`layout_gnome.qss`](file:///home/aadi/stratos-maneki-neko-qt6/assets/styles/layout_gnome.qss) and [`layout_wm.qss`](file:///home/aadi/stratos-maneki-neko-qt6/assets/styles/layout_wm.qss) for `TaskProgressList` and the log toggle header.
+
+#### Phase 3 — Automated & Visual Verification
+1. Add unit & integration tests verifying:
+   - `TaskRunner` strips `@@PROGRESS ` lines from `log_view` (handling chunked partial lines cleanly) and emits structured `appProgressUpdated` events.
+   - `AnimatedProgressBar` enters looping indeterminate mode during builds, updates smoothly on per-app completion (`1/3` → `2/3` → `3/3`), and stops its timer on completion/hide.
+   - `TaskProgressList` tracks per-app states (`queued` → `building` → `installing` → `done` / `failed`) accurately across multi-app batches and reparenting (`docked` ↔ `detached`).
+   - Visual offscreen screenshot verification across GNOME & WM editions (dark & light themes) with multiple queued/building/completed apps.
