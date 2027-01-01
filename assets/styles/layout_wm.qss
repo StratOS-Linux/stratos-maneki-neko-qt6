@@ -260,12 +260,7 @@ QFrame#ConsolePanel {
 }
 
 QSplitter#MainContentSplitter::handle {
-    background-color: palette(mid);
-    width: 3px;
-}
-
-QSplitter#MainContentSplitter::handle:hover {
-    background-color: palette(highlight);
+    background-color: transparent;
 }
 
 QProgressBar#ConsoleProgressBar {

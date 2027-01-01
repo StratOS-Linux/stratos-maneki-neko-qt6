@@ -76,17 +76,46 @@ def main() -> int:
     win.packages_page.search_entry.clear()
     print("[PASS] PackagesPage category pills & live search filtering verified.")
 
-    # 4. Test TaskRunner.build_package_tasks coalescing
+    # 4. Test TaskRunner.build_package_tasks coalescing & privilege separation
     selections = [
         ("Mozilla Firefox", "pacman", "firefox"),
         ("VSCodium", "aur", "vscodium-bin"),
         ("OnlyOffice", "flatpak", "org.onlyoffice.desktopeditors"),
         ("MPV", "pacman", "mpv"),
+        ("StratVIM", "script", "stratvim_installer"),
     ]
     tasks = TaskRunner.build_package_tasks(selections, system_wide_flatpak=True)
-    assert len(tasks) == 3, f"Expected 2 pacman pkgs coalesced into 1 task + 1 flatpak + 1 aur = 3 tasks, got {len(tasks)}"
-    assert "firefox" in tasks[0].args and "mpv" in tasks[0].args
-    print("[PASS] TaskRunner coalesced multiple Pacman packages into a single pkexec batch.")
+    # 1 pacman batch (root) + 1 flatpak batch (root for --system) + 1 aur yay batch (user->pkexec) + 1 script (user) = 4
+    assert len(tasks) == 4, f"Expected 4 coalesced privilege-separated tasks, got {len(tasks)}"
+
+    pacman_task, fp_sys_task, aur_task, script_task = tasks
+    assert pacman_task.requires_root is True
+    assert pacman_task.args[0].endswith("pacmanPackageInstaller.sh")
+    assert "firefox" in pacman_task.args and "mpv" in pacman_task.args
+    assert pacman_task.display_command().startswith("pkexec ")
+
+    assert fp_sys_task.requires_root is True, "System-wide Flatpak must run via pkexec (EUID==0)"
+    assert fp_sys_task.args[0].endswith("flatpakPackageInstaller.sh")
+    assert "--system" not in fp_sys_task.args and "--user" not in fp_sys_task.args
+    assert "org.onlyoffice.desktopeditors" in fp_sys_task.args
+
+    assert aur_task.requires_root is False, "aurPackageInstaller.sh runs yay as non-root (elevates internally via --sudo pkexec)"
+    assert aur_task.args[0].endswith("aurPackageInstaller.sh")
+    assert "vscodium-bin" in aur_task.args
+
+    assert script_task.requires_root is False
+    assert script_task.args == ["-c", "stratvim_installer"]
+
+    # Also verify per-user Flatpak runs as non-root user
+    user_fp_tasks = TaskRunner.build_package_tasks(
+        [("OnlyOffice", "flatpak", "org.onlyoffice.desktopeditors")],
+        system_wide_flatpak=False,
+    )
+    assert len(user_fp_tasks) == 1
+    assert user_fp_tasks[0].requires_root is False
+    assert user_fp_tasks[0].args[0].endswith("flatpakPackageInstaller.sh")
+    assert "--user" not in user_fp_tasks[0].args
+    print("[PASS] TaskRunner coalescing & user/pkexec privilege model (Pacman, Flatpak system/user, AUR build+install, scripts) verified.")
 
     # 5. Test live asynchronous QProcess execution & TerminalDrawer streaming in dry-run mode
     win.packages_page.clear_all_selections()

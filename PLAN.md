@@ -584,3 +584,82 @@ flowchart TD
 - **Automated Verification Suites:**
   - `test_env/test_responsive_layout.py` — launch geometry matrix, `FlowLayout`, `ContentClamp`, and programmatic zero-overlap / zero-pill-crush / zero-horizontal-overflow audit across `640×480` through `1920×1080` in GNOME & Hyprland editions.
   - `test_env/test_console_detach.py` — live `QProcess` streaming across `docked → detached → safe-close → HeaderBar reopen → re-dock`, `1280×800` VM auto-detach, narrow-window auto-undock, live `ConsoleDialog` theme inheritance, and `Ctrl+J` / `Esc` scoping.
+
+
+---
+
+## 11. Single-`pkexec` Privileged Batch Orchestrator Plan *(Pending Review)*
+
+> **Problem:** `pkexec` uses Polkit's `auth_admin` rule by default (which never caches authorization across invocations). Installing a mix of Pacman, system-wide Flatpak, and AUR packages via `yay --sudo pkexec` currently triggers **2–4 separate Polkit password prompts** (`pacmanPackageInstaller.sh`, `yay` repo `makedepends`, `yay` `pacman -U`, `yay` `pacman -D`, and `flatpakPackageInstaller.sh --system`).
+>
+> **Goal:** Guarantee **at most 1 Polkit password prompt per installation batch** — regardless of how many Pacman, system-wide Flatpak, and AUR packages are selected — while preserving full `yay` dependency resolution (repo + recursive AUR dependencies), non-root `makepkg` builds, `/tmp` vs `~/.cache` build directory selection, and live output streaming in `ConsolePanel`.
+
+### 11.1 Architecture Overview
+
+Instead of invoking `pkexec` separately per package type or per `yay` internal `pacman` call, `TaskRunner.build_package_tasks()` consolidates all privileged work into **one single `pkexec` Python orchestrator** (`src/scripts/installscripts/privileged_batch_installer.py`), while leaving purely user-level tasks unprivileged (0 prompts):
+
+```mermaid
+flowchart TD
+    TR["TaskRunner.build_package_tasks()"] --> Priv{"Any root work?\n(Pacman OR System Flatpak OR AUR)"}
+    TR --> UserTasks["Unprivileged User Tasks (0 prompts)\n• Per-user Flatpaks (--user)\n• Custom scripts (StratVIM, StratMacs)"]
+
+    Priv -- "Yes (1 single pkexec prompt)" --> Orch["pkexec python3 privileged_batch_installer.py\n(Runs as EUID == 0; resolves invoking user via PKEXEC_UID)"]
+
+    Orch --> Step1["Step 1: Pacman Batch (as root)\npacmanPackageInstaller.sh <pacman_pkgs...>"]
+    Step1 --> Step2["Step 2: System Flatpaks (as root)\nflatpakPackageInstaller.sh <app_ids...> (--system)"]
+    Step2 --> Step3["Step 3: AUR Batch via yay\n1. Start ephemeral Unix socket bridge (pacman-only allowlist + SO_PEERCRED)\n2. Drop privileges (runuser -u <user>) -> yay -S --builddir ... --batchinstall --sudo <bridge>\n3. yay builds as non-root; pacman calls route over bridge to root parent (0 extra prompts)\n4. Destroy socket, bridge & temp build dir in finally/signal handler"]
+```
+
+### 11.2 How the Ephemeral `pacman`-Only Bridge Works Safely
+Because `makepkg` strictly forbids running as root, the root orchestrator must drop privileges back to the regular user to run `yay`, while still allowing `yay` to install missing repo `makedepends`/`depends` and batch-install built `.pkg.tar.*` archives without prompting for a password again:
+
+1. **Authentic Invoking User Lookup:**
+   - The orchestrator reads `PKEXEC_UID` (injected by `pkexec` itself, never trusted from CLI args) and resolves `(username, uid, gid, home_dir)` via `pwd.getpwuid()`.
+2. **Scoped Temporary Build Directory:**
+   - Checks free space on `/tmp` (`shutil.disk_usage("/tmp").free >= 3 GiB`): uses `/tmp/maneki-neko-aur-<pid>` if sufficient space is available, otherwise falls back to `<user_home>/.cache/maneki-neko-aur-<pid>`.
+   - Sets ownership of the build dir to `uid:gid` so non-root `yay` / `makepkg` can write freely.
+3. **Hardened Ephemeral Unix Domain Socket (`pacman`-Only Allowlist):**
+   - Creates a temporary directory (`/run/user/<uid>/...` or `/tmp/maneki-neko-bridge-<pid>`, mode `0700`, owned by `uid:gid`) holding a Unix domain socket `pacman.sock` and a tiny executable client script `pacman_bridge.py` (`0755`).
+   - A daemon thread inside the root orchestrator accepts connections on `pacman.sock` and enforces **two strict security checks** on every request:
+     1. **Kernel peer credential check (`SO_PEERCRED`):** Rejects any connection whose `peer_uid != target_uid` (prevents any other local user from contacting the socket).
+     2. **Strict command allowlist:** Only allows executing **`/usr/bin/pacman`** (`argv[0]` must be `"pacman"` or `"/usr/bin/pacman"`). Any other binary or shell invocation is immediately rejected with exit code `126`.
+   - When `yay` calls `<pacman_bridge.py> pacman -S --asdeps ...` or `<pacman_bridge.py> pacman -U ...`, the root parent executes `["/usr/bin/pacman", *args]` directly (inheriting live stdout/stderr so progress streams immediately into `ConsolePanel`) and returns the exact exit code to `yay`.
+4. **Privilege-Dropped `yay` Execution:**
+   - Runs as the invoking user via `runuser -u <username> --` with `HOME=<user_home>` and `XDG_CACHE_HOME=<user_home>/.cache`:
+     ```bash
+     yay -S \
+       --builddir "$BUILD_DIR" \
+       --batchinstall \
+       --cleanafter \
+       --noconfirm --needed \
+       --sudo "$BRIDGE_SCRIPT" --sudoflags "" \
+       --sudoloop=false \
+       --answerclean None --answerdiff None --answeredit None \
+       --noremovemake \
+       --mflags "--skippgpcheck" \
+       <aur_pkgs...>
+     ```
+5. **Guaranteed Teardown & Cancel Handling:**
+   - Installs `SIGTERM` / `SIGINT` handlers that forward termination to active child processes and always runs `finally:` cleanup removing `pacman.sock`, `pacman_bridge.py`, and `BUILD_DIR`.
+
+### 11.3 Prompt Count Summary
+
+| User Selection | Password Prompts |
+| :--- | :---: |
+| User-only Flatpaks (`Flatpaks System-Wide` OFF) + StratVIM/StratMacs | **0** |
+| Pacman only | **1** |
+| System-wide Flatpak only | **1** |
+| AUR only (any number of packages, including missing `makedepends` & recursive AUR deps) | **1** |
+| **Pacman + System-wide Flatpak + multiple AUR packages + StratVIM** | **1** |
+
+### 11.4 File-by-File Implementation Plan
+
+| File | Action | Details |
+| :--- | :--- | :--- |
+| `src/scripts/installscripts/privileged_batch_installer.py` | **Create** | Pure stdlib Python 3 orchestrator invoked via `pkexec`. Runs `--pacman` (via `pacmanPackageInstaller.sh`), `--flatpak-system` (via `flatpakPackageInstaller.sh`), and `--aur` (via privilege-dropped `yay` + `SO_PEERCRED` `pacman`-only Unix socket bridge). |
+| [`src/core/runner.py`](file:///home/aadi/stratos-maneki-neko-qt6/src/core/runner.py) | **Update** | Update `TaskRunner.build_package_tasks()` to group all privileged targets (`pacman`, `system_wide_flatpak=True` flatpaks, and `aur`) into **one** `TaskCommand(requires_root=True)` calling `privileged_batch_installer.py`, followed by any unprivileged user tasks (`system_wide_flatpak=False` flatpaks and `script` installers). |
+| [`src/scripts/installscripts/aurPackageInstaller.sh`](file:///home/aadi/stratos-maneki-neko-qt6/src/scripts/installscripts/aurPackageInstaller.sh) | **Keep** | Keep working as a standalone CLI script for direct manual use. |
+| [`test_env/test_full_app.py`](file:///home/aadi/stratos-maneki-neko-qt6/test_env/test_full_app.py) | **Update** | Update `build_package_tasks()` assertions to verify: (a) mixed Pacman + System Flatpak + AUR produces **1** `pkexec` batch task + user script tasks, (b) user-only Flatpak + script produces **0** root tasks, and (c) add unit tests for the Unix socket bridge's `SO_PEERCRED` & `pacman`-only allowlist validation (rejecting non-`pacman` commands cleanly). |
+
+### 11.5 Complementary Distro-Level Enhancement (Phase 5 `PKGBUILD`)
+When building the Arch/StratOS `PKGBUILD`, optionally ship `/usr/share/polkit-1/actions/org.stratos.manekineko.policy` with `<allow_active>auth_admin_keep</allow_active>` for `/opt/maneki-neko/src/scripts/installscripts/privileged_batch_installer.py` so even separate operations triggered back-to-back (e.g., *System Update* → *Install Software*) reuse the cached 5-minute Polkit authorization.

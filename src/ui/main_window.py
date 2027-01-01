@@ -20,6 +20,7 @@ from src.ui.components import (
     AdwCarouselWidget,
     ConsolePanel,
     HeaderBar,
+    KnobSplitter,
     RescueBanner,
 )
 from src.ui.dialogs import ConsoleDialog, CreditsDialog
@@ -131,13 +132,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.theme_manager.qt6ctRescueTriggered.connect(self._on_rescue_triggered)
         root_layout.addWidget(self.rescue_banner)
 
-        # 3. Horizontal Splitter: Left = Main Content, Right = Dockable Installation Console
-        self.content_splitter = QtWidgets.QSplitter(
+        # 3. Horizontal Splitter with Grab Knob: Left = Main Content, Right = Dockable Console
+        self.content_splitter = KnobSplitter(
             QtCore.Qt.Orientation.Horizontal, central
         )
         self.content_splitter.setObjectName("MainContentSplitter")
         self.content_splitter.setChildrenCollapsible(False)
-        self.content_splitter.setHandleWidth(6)
+        self.content_splitter.setHandleWidth(18)
         self.content_splitter.splitterMoved.connect(self._on_splitter_moved)
 
         self.carousel: AdwCarouselWidget | None = None

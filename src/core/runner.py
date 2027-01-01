@@ -9,6 +9,7 @@ a `--dry-run` simulation mode for safe testing.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
 import re
 import shutil
 from typing import Sequence
@@ -36,9 +37,13 @@ class TaskCommand:
     requires_root: bool = False
     use_external_terminal: bool = False
     working_dir: str | None = None
+    task_id: str | None = None
+    depends_on_id: str | None = None
 
     def display_command(self) -> str:
         parts = [self.program, *self.args]
+        if self.requires_root and os.geteuid() != 0:
+            parts = ["pkexec", *parts]
         return " ".join(parts)
 
 
@@ -67,6 +72,8 @@ class TaskRunner(QtCore.QObject):
         self._failed_count: int = 0
         self._running: bool = False
         self._cancelled: bool = False
+        self._current_task: TaskCommand | None = None
+        self._failed_task_ids: set[str] = set()
 
         self._process: QtCore.QProcess | None = None
 
@@ -88,6 +95,8 @@ class TaskRunner(QtCore.QObject):
         self._current_index = 0
         self._failed_count = 0
         self._cancelled = False
+        self._current_task = None
+        self._failed_task_ids.clear()
         self._running = True
         self.queueStarted.emit(self._total_tasks)
         self._run_next()
@@ -115,8 +124,22 @@ class TaskRunner(QtCore.QObject):
             return
 
         task = self._queue.pop(0)
+        self._current_task = task
         self._current_index += 1
         self.taskStarted.emit(self._current_index, self._total_tasks, task.title)
+
+        # Skip dependent tasks (e.g. root aurPackageInstaller.sh if user aurPackageBuilder.sh failed)
+        if task.depends_on_id and task.depends_on_id in self._failed_task_ids:
+            self._failed_count += 1
+            if task.task_id:
+                self._failed_task_ids.add(task.task_id)
+            self.outputReceived.emit(
+                f"\n==> [{self._current_index}/{self._total_tasks}] {task.title}\n"
+                f"    [Skipped: prerequisite task '{task.depends_on_id}' failed]\n"
+            )
+            self.taskFinished.emit(self._current_index, 1)
+            QtCore.QTimer.singleShot(50, self._run_next)
+            return
 
         cmd_preview = task.display_command()
         prefix = "[DRY-RUN] " if self.dry_run else ""
@@ -136,7 +159,17 @@ class TaskRunner(QtCore.QObject):
             term_prefix = detect_preferred_terminal(self.env_info)
             program = term_prefix[0]
             args = [*term_prefix[1:], cmd_preview]
-        elif task.requires_root and shutil.which("pkexec"):
+        elif task.requires_root and os.geteuid() != 0:
+            if not shutil.which("pkexec"):
+                self._failed_count += 1
+                if task.task_id:
+                    self._failed_task_ids.add(task.task_id)
+                self.outputReceived.emit(
+                    "[Error] 'pkexec' (polkit) is not installed; cannot run privileged task.\n"
+                )
+                self.taskFinished.emit(self._current_index, 127)
+                QtCore.QTimer.singleShot(50, self._run_next)
+                return
             program = "pkexec"
             args = [task.program, *task.args]
         else:
@@ -170,6 +203,8 @@ class TaskRunner(QtCore.QObject):
                 "[Error] Process failed to start (binary not found or insufficient permissions).\n"
             )
             self._failed_count += 1
+            if self._current_task is not None and self._current_task.task_id:
+                self._failed_task_ids.add(self._current_task.task_id)
             self.taskFinished.emit(self._current_index, 127)
             self._process = None
             QtCore.QTimer.singleShot(50, self._run_next)
@@ -180,6 +215,8 @@ class TaskRunner(QtCore.QObject):
         self._on_ready_read()
         if exit_status != QtCore.QProcess.ExitStatus.NormalExit or exit_code != 0:
             self._failed_count += 1
+            if self._current_task is not None and self._current_task.task_id:
+                self._failed_task_ids.add(self._current_task.task_id)
             self.outputReceived.emit(
                 f"    [Exited with code {exit_code}]\n"
             )
@@ -198,10 +235,18 @@ class TaskRunner(QtCore.QObject):
         selections: Sequence[tuple[str, str, str]],
         system_wide_flatpak: bool = True,
     ) -> list[TaskCommand]:
-        """Build coalesced TaskCommands from `(pkg_name, source_type, target)` tuples.
+        """Build coalesced, privilege-accurate TaskCommands from `(pkg_name, source_type, target)` tuples.
 
-        Groups all `pacman` packages into a single `pkexec pacman -S --noconfirm --needed ...`
-        call so the user only authenticates with Polkit once.
+        Execution privilege model:
+        - `pacmanPackageInstaller.sh`: Admin (`requires_root=True` via `pkexec`), coalesced batch.
+        - `flatpakPackageInstaller.sh`: Detects `$EUID == 0` for `--system` vs non-root for `--user`
+          (accepts `<app_id1> <app_id2> ...` directly with NO `--system`/`--user` CLI flag).
+          Runs with `requires_root=True` (`pkexec`) when `system_wide_flatpak=True`, or as user when `False`.
+        - `aurPackageInstaller.sh`: User-level (`requires_root=False`) — runs `yay -S` with
+          `--builddir` (`/tmp` when >=3 GiB free, else `~/.cache`), `--batchinstall`, and
+          `--sudo pkexec --sudoflags "" --sudoloop=false` so builds run as non-root and
+          built `.pkg.tar.*` archives batch-install via Polkit.
+        - `script` installers (e.g. `stratvim_installer`, `stratmacs_installer`): User-level (`requires_root=False`).
         """
         pacman_pkgs: list[str] = []
         flatpak_pkgs: list[tuple[str, str]] = []
@@ -220,7 +265,7 @@ class TaskRunner(QtCore.QObject):
 
         tasks: list[TaskCommand] = []
 
-        # 1. Coalesced Pacman batch (single pkexec prompt)
+        # 1. Coalesced Pacman batch (Admin via pkexec)
         if pacman_pkgs:
             pacman_script = str(INSTALL_SCRIPTS_DIR / "pacmanPackageInstaller.sh")
             tasks.append(
@@ -232,32 +277,37 @@ class TaskRunner(QtCore.QObject):
                 )
             )
 
-        # 2. Flatpak packages
-        flatpak_script = str(INSTALL_SCRIPTS_DIR / "flatpakPackageInstaller.sh")
-        scope_flag = "--system" if system_wide_flatpak else "--user"
-        for pkg_name, app_id in flatpak_pkgs:
+        # 2. Coalesced Flatpak batch (Admin via pkexec for --system, User for --user)
+        if flatpak_pkgs:
+            flatpak_script = str(INSTALL_SCRIPTS_DIR / "flatpakPackageInstaller.sh")
+            fp_names = ", ".join(name for name, _app_id in flatpak_pkgs)
+            fp_ids = [app_id for _name, app_id in flatpak_pkgs]
+            scope_label = "System-Wide" if system_wide_flatpak else "Per-User"
             tasks.append(
                 TaskCommand(
-                    title=f"Install {pkg_name} (Flatpak {scope_flag})",
+                    title=f"Install Flatpak packages ({scope_label}: {fp_names})",
                     program="bash",
-                    args=[flatpak_script, scope_flag, app_id],
+                    args=[flatpak_script, *fp_ids],
+                    requires_root=system_wide_flatpak,
+                )
+            )
+
+        # 3. Coalesced AUR batch via yay (--builddir /tmp or ~/.cache, --batchinstall, --sudo pkexec)
+        if aur_pkgs:
+            aur_names = ", ".join(name for name, _target in aur_pkgs)
+            aur_targets = [target for _name, target in aur_pkgs]
+            aur_installer = str(INSTALL_SCRIPTS_DIR / "aurPackageInstaller.sh")
+
+            tasks.append(
+                TaskCommand(
+                    title=f"Build & Install AUR packages ({aur_names})",
+                    program="bash",
+                    args=[aur_installer, *aur_targets],
                     requires_root=False,
                 )
             )
 
-        # 3. AUR packages (built as user via aurPackageBuilder.sh / yay / paru)
-        aur_script = str(INSTALL_SCRIPTS_DIR / "aurPackageInstaller.sh")
-        for pkg_name, aur_target in aur_pkgs:
-            tasks.append(
-                TaskCommand(
-                    title=f"Build & Install {pkg_name} (AUR: {aur_target})",
-                    program="bash",
-                    args=[aur_script, aur_target],
-                    requires_root=False,
-                )
-            )
-
-        # 4. Custom script packages (e.g. StratVIM, Stratmacs)
+        # 4. Custom user-level script packages (e.g. StratVIM, StratMacs)
         for pkg_name, script_cmd in script_pkgs:
             tasks.append(
                 TaskCommand(

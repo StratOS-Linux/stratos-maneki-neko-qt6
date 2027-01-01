@@ -14,6 +14,133 @@ from src.core.runner import TaskRunner
 from src.ui.responsive import ElidingLabel, ResponsiveState
 
 
+def _lerp_color(c1: QtGui.QColor, c2: QtGui.QColor, t: float) -> QtGui.QColor:
+    t = max(0.0, min(1.0, float(t)))
+    return QtGui.QColor(
+        int(c1.red() + (c2.red() - c1.red()) * t),
+        int(c1.green() + (c2.green() - c1.green()) * t),
+        int(c1.blue() + (c2.blue() - c1.blue()) * t),
+        int(c1.alpha() + (c2.alpha() - c1.alpha()) * t),
+    )
+
+
+class KnobSplitterHandle(QtWidgets.QSplitterHandle):
+    """Palette-aware QSplitterHandle with a centered grab knob and hover/drag highlight."""
+
+    def __init__(
+        self,
+        orientation: QtCore.Qt.Orientation,
+        parent: QtWidgets.QSplitter,
+    ) -> None:
+        super().__init__(orientation, parent)
+        self.setObjectName("ConsoleResizeHandle")
+        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_Hover, True)
+        self.setMouseTracking(True)
+        self.setCursor(
+            QtCore.Qt.CursorShape.SplitHCursor
+            if orientation == QtCore.Qt.Orientation.Horizontal
+            else QtCore.Qt.CursorShape.SplitVCursor
+        )
+        self.setToolTip("Drag to resize Installation Console")
+        self._hovered: bool = False
+        self._pressed: bool = False
+
+    def sizeHint(self) -> QtCore.QSize:
+        if self.orientation() == QtCore.Qt.Orientation.Horizontal:
+            return QtCore.QSize(18, 60)
+        return QtCore.QSize(60, 18)
+
+    def enterEvent(self, event: QtGui.QEnterEvent | None) -> None:
+        super().enterEvent(event)
+        self._hovered = True
+        self.update()
+
+    def leaveEvent(self, event: QtCore.QEvent | None) -> None:
+        super().leaveEvent(event)
+        self._hovered = False
+        self.update()
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent | None) -> None:
+        if event is not None and event.button() == QtCore.Qt.MouseButton.LeftButton:
+            self._pressed = True
+            self.update()
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event: QtGui.QMouseEvent | None) -> None:
+        if self._pressed:
+            self._pressed = False
+            self.update()
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, _event: QtGui.QPaintEvent | None) -> None:
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+
+        pal = self.palette()
+        w = float(self.width())
+        h = float(self.height())
+        cx = w / 2.0
+        cy = h / 2.0
+
+        mid = pal.color(QtGui.QPalette.ColorRole.Mid)
+        highlight = pal.color(QtGui.QPalette.ColorRole.Highlight)
+        btn_bg = pal.color(QtGui.QPalette.ColorRole.Button)
+        win_fg = pal.color(QtGui.QPalette.ColorRole.WindowText)
+        hi_fg = pal.color(QtGui.QPalette.ColorRole.HighlightedText)
+
+        active = self._hovered or self._pressed
+
+        # Subtle center hairline divider
+        line_color = _lerp_color(mid, highlight, 0.7 if active else 0.0)
+        painter.setPen(QtGui.QPen(line_color, 1.2))
+        painter.drawLine(QtCore.QPointF(cx, 0.0), QtCore.QPointF(cx, h))
+
+        # Centered thick pill knob (12px wide x 56px tall with full semicircular caps)
+        knob_w = min(12.0, max(10.0, w - 4.0))
+        knob_h = min(56.0, max(36.0, h * 0.16))
+        knob_rect = QtCore.QRectF(
+            cx - knob_w / 2.0,
+            cy - knob_h / 2.0,
+            knob_w,
+            knob_h,
+        )
+        radius = knob_w / 2.0
+
+        if self._pressed:
+            fill = highlight
+            border = highlight
+            dot_color = hi_fg
+        elif self._hovered:
+            fill = _lerp_color(btn_bg, highlight, 0.85)
+            border = highlight
+            dot_color = hi_fg
+        else:
+            fill = _lerp_color(btn_bg, mid, 0.45)
+            border = _lerp_color(mid, win_fg, 0.35)
+            dot_color = QtGui.QColor(win_fg)
+            dot_color.setAlpha(185)
+
+        painter.setPen(QtGui.QPen(border, 1.3))
+        painter.setBrush(QtGui.QBrush(fill))
+        painter.drawRoundedRect(knob_rect, radius, radius)
+
+        # 3 crisp centered grip dots inside the pill
+        painter.setPen(QtCore.Qt.PenStyle.NoPen)
+        painter.setBrush(QtGui.QBrush(dot_color))
+        dot_r = 1.7
+        for dy in (-9.0, 0.0, 9.0):
+            painter.drawEllipse(QtCore.QPointF(cx, cy + dy), dot_r, dot_r)
+
+        painter.end()
+
+
+class KnobSplitter(QtWidgets.QSplitter):
+    """QSplitter using `KnobSplitterHandle` for an easy-to-grab centered resize knob."""
+
+    def createHandle(self) -> QtWidgets.QSplitterHandle:
+        return KnobSplitterHandle(self.orientation(), self)
+
+
 class ConsolePanel(QtWidgets.QFrame):
     """Vertical-first live console displaying TaskRunner status, progress, and logs."""
 
@@ -153,6 +280,16 @@ class ConsolePanel(QtWidgets.QFrame):
         self.cancel_btn.clicked.connect(self.runner.cancel)
         footer_row.addWidget(self.cancel_btn)
 
+        # Native bottom-right corner resize grip (shown when detached in ConsoleDialog)
+        self.size_grip = QtWidgets.QSizeGrip(self)
+        self.size_grip.setToolTip("Drag to resize dialog")
+        self.size_grip.hide()
+        footer_row.addWidget(
+            self.size_grip,
+            0,
+            QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignBottom,
+        )
+
         layout.addLayout(footer_row)
 
         # Connect TaskRunner signals
@@ -179,6 +316,7 @@ class ConsolePanel(QtWidgets.QFrame):
     def set_detached_mode(self, detached: bool) -> None:
         """Toggle header button between 'Detach ↗' (docked) and 'Dock ↙' (detached dialog)."""
         self._is_detached = detached
+        self.size_grip.setVisible(detached)
         if detached:
             self.detach_btn.setText("Dock ↙")
             self.detach_btn.setToolTip("Dock console back into the side panel")
